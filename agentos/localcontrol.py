@@ -281,6 +281,30 @@ class LocalControl:
                             (adapter,provider_session,session_id,event["seq"]))
             return event
 
+    def register_slot(self,session_id,slot,*,trusted=False):
+        """Bind an explicitly approved runtime worker slot to one participant."""
+        _need(trusted is True,"explicit trusted work slot required")
+        _label(slot)
+        session=self.session(session_id)
+        _need(slot.startswith(session["project"]+"/") and slot!=session["project"]+"/",
+              "slot outside logical project namespace")
+        self._authorize_session(session)
+        authority.authorize(self.runtime.root,slot,session["team"],session["role"])
+        payload={"slot":slot}
+        with self.runtime.transaction():
+            prior=self.db.execute("SELECT session FROM lc_events WHERE kind='work_slot' AND payload=?",
+                                  (canonical(payload),)).fetchone()
+            _need(prior is None or prior["session"]==session_id,"slot belongs to another participant")
+            return self._emit(session_id,"work_slot",slot,payload)
+
+    def _work_project(self,session,row):
+        project=row["project"]
+        if project!=session["project"]:
+            prior=self.db.execute("SELECT 1 FROM lc_events WHERE session=? AND kind='work_slot' AND payload=?",
+                                  (session["id"],canonical({"slot":project}))).fetchone()
+            _need(prior is not None,"task outside session project")
+        return project
+
     def _current(self,work):
         _need(isinstance(work,WorkRef),"exact work reference required")
         row=self.runtime.status(work.task)
@@ -294,14 +318,15 @@ class LocalControl:
         # bind_work confirms the exact role/grant using the existing Authority;
         # it cannot assign a previously unapproved task because of that check.
         row=self._current(work)
-        _need(row["project"]==session["project"],"task outside session project")
-        grant=authority.authorize(self.runtime.root,session["project"],session["team"],session["role"])
+        project=self._work_project(session,row)
+        self._authorize_session(session)
+        grant=authority.authorize(self.runtime.root,project,session["team"],session["role"])
         authority.check_start(self.runtime.root,work.task,self.runtime)
-        authority.bind_work(self.runtime.root,work.task,session["project"],session["team"],session["role"],grant)
-        with authority.bound_approval(self.runtime.root,work.task,session["project"]):
+        authority.bind_work(self.runtime.root,work.task,project,session["team"],session["role"],grant)
+        with authority.bound_approval(self.runtime.root,work.task,project):
             # Detect a legacy-to-protected transition after the initial check;
             # the authority reservation keeps an existing grant stable.
-            _need(authority.authorize(self.runtime.root,session["project"],session["team"],session["role"])==grant,
+            _need(authority.authorize(self.runtime.root,project,session["team"],session["role"])==grant,
                   "authority profile or grant changed")
             with self.runtime.transaction():
                 yield self._current(work)

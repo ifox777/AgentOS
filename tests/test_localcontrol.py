@@ -188,6 +188,35 @@ class LocalControlTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.control.send_message(worker["id"],"revoked-message","not delivered")
 
+    def test_explicit_work_slot_requires_grant_and_unique_owner(self):
+        authority.protect(self.root)
+        authority.grant(self.root,"demo","builders","developer")
+        first=self.session("worker")
+        second=self.session("another")
+        with self.assertRaises(PermissionError):
+            self.control.register_slot(first["id"],"demo/slot",trusted=True)
+        authority.grant(self.root,"demo/slot","builders","developer")
+        with self.assertRaises(ValueError):
+            self.control.register_slot(first["id"],"demo/slot")
+        with self.assertRaises(ValueError):
+            self.control.register_slot(first["id"],"different/slot",trusted=True)
+        registered=self.control.register_slot(first["id"],"demo/slot",trusted=True)
+        self.reopen()
+        self.assertEqual(registered,self.control.register_slot(first["id"],"demo/slot",trusted=True))
+        with self.assertRaises(ValueError):
+            self.control.register_slot(second["id"],"demo/slot",trusted=True)
+        work=self.submit("slot-work",project="demo/slot")
+        grant=authority.authorize(self.root,"demo/slot","builders","developer")
+        authority.bind_work(self.root,work.task,"demo/slot","builders","developer",grant)
+        with self.assertRaises(ValueError):
+            self.control.bind_task(second["id"],"wrong-owner",work)
+        self.control.bind_task(first["id"],"bound",work)
+        supervise(self.root)
+        self.control.record_result(first["id"],"result",work)
+        authority.revoke(self.root,"demo/slot","builders","developer")
+        with self.assertRaises(PermissionError):
+            self.control.record_result(first["id"],"result",work)
+
     def test_receipt_across_process_exit_and_reopen(self):
         worker=self.session("worker")
         message=self.control.send_message(worker["id"],"exit-check","hello")

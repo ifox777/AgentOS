@@ -1,6 +1,6 @@
 # Offline installation and first local task
 
-This guide applies to the 0.2.0.dev1 baseline on POSIX with Python 3.9 or later and pip available in a virtual environment. No network or provider account is needed. The local process runs with your OS permissions; use only commands and workspaces you trust.
+This guide applies to the 0.3.0.dev1 baseline on POSIX with Python 3.9 or later and pip available in a virtual environment. No network or provider account is needed. The local process runs with your OS permissions; use only commands and workspaces you trust.
 
 From a clean source checkout, choose paths outside the checkout:
 
@@ -10,7 +10,7 @@ python3 -m venv /tmp/agentos-venv
 /tmp/agentos-venv/bin/agentos --version
 ```
 
-The PEP 517 backend uses only the Python standard library. Alternatively build the wheel and source candidate with `PAOS_OUTPUT=/tmp/agentos-dist python3 scripts/build.py`, then install `/tmp/agentos-dist/agentos_local-0.2.0.dev1-py3-none-any.whl` using `pip --isolated install --no-index --no-deps <wheel>`. These commands do not fetch dependencies. `candidate.tar.gz` is a deterministic source snapshot. The dependency-free PEP 517 backend also supports a standard source-distribution hook; a frontend can build the versioned sdist without fetching build requirements. The allowlisted source file modes are deterministic rather than inherited from the checkout. Source and wheel use a fixed explicit allowlist in `scripts/build.py`; a new module, guide, or test must be added to it deliberately and reviewed before it can appear in the distribution.
+The PEP 517 backend uses only the Python standard library. Alternatively build the wheel and source candidate with `PAOS_OUTPUT=/tmp/agentos-dist python3 scripts/build.py`, then install `/tmp/agentos-dist/agentos_local-0.3.0.dev1-py3-none-any.whl` using `pip --isolated install --no-index --no-deps <wheel>`. These commands do not fetch dependencies. `candidate.tar.gz` is a deterministic source snapshot. The dependency-free PEP 517 backend also supports a standard source-distribution hook; a frontend can build the versioned sdist without fetching build requirements. The allowlisted source file modes are deterministic rather than inherited from the checkout. Source and wheel use a fixed explicit allowlist in `scripts/build.py`; a new module, guide, or test must be added to it deliberately and reviewed before it can appear in the distribution.
 
 ## First task
 

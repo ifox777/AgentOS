@@ -2,11 +2,11 @@
 
 # AgentOS — local agent coordination
 
-**Version: 0.2.0.dev1 (development).** AgentOS is a local, CLI-agnostic control plane for explicit task execution. It records work, routes requests to an available model configuration, starts independent worker processes, persists their results, and delivers terminal events through an approved local adapter. Optional local role grants bind a task to its project and authorize execution and delivery. It is not a production remote-agent platform or an authentication service.
+**Version: 0.3.0.dev1 (development).** AgentOS is a local, CLI-agnostic control plane for explicit task execution. It records work, routes requests to an available model configuration, starts independent worker processes, persists their results, and delivers terminal events through an approved local adapter. Optional local role grants bind a task to its project and authorize execution and delivery. It is not a production remote-agent platform or an authentication service.
 
 ## 1. Install (offline)
 
-Get the source from [GitHub](https://github.com/ifox777/AgentOS) or [GitVerse](https://gitverse.ru/ifox777/AgentOS). From a clean checkout of the main branch (currently a development version, not a stable release), use Python 3.9+ on macOS or Linux:
+Get the source from [GitHub](https://github.com/ifox777/AgentOS) or [GitVerse](https://gitverse.ru/ifox777/AgentOS). From a clean checkout of this development candidate (not a stable release), use Python 3.9+ on macOS or Linux:
 
 ```sh
 scope=$(mktemp -d)
@@ -16,7 +16,7 @@ A="$scope/venv/bin/agentos"
 "$A" --version
 ```
 
-The version should be `0.2.0.dev1`. The PEP 517 backend uses the standard library only. You can also install the wheel built by `PAOS_OUTPUT="$scope/dist" python3 scripts/build.py` using the same offline pip options. See [installation and backup](docs/installation.md) for the source snapshot, standard sdist hook, fixed public file allowlist, and rollback.
+The version should be `0.3.0.dev1`. The PEP 517 backend uses the standard library only. You can also install the wheel built by `PAOS_OUTPUT="$scope/dist" python3 scripts/build.py` using the same offline pip options. See [installation and backup](docs/installation.md) for the source snapshot, standard sdist hook, fixed public file allowlist, and rollback.
 
 ## 2. First task — no model or account needed
 
@@ -54,6 +54,17 @@ Follow the [protected end-to-end quickstart](docs/service.md#protected-end-to-en
 - [Local role grants and authorization](docs/identity.md): the ordinary supervisor/worker checks the active bound grant before execution, and the gate rechecks it before durably authorizing launch. Revocation blocks new authorization, not effects already authorized.
 - [Model routing](docs/model-routing.md): stores the catalog, request, first-choice plan and result. Selection is local/offline; the chosen trusted executable can call a provider.
 - [Local event service](docs/service.md): the private FIFO is a best-effort wake signal, not the outbox. The service records its receipt before adapter invocation, success before ACK, and reconciles successful delivery after restart without repeating it. Unknown adapter effects require explicit resolution.
+
+## 5. Local team: separate worktrees
+
+After installing, run the offline [local team example](docs/localteam.md) from the source checkout:
+
+```sh
+"$scope/venv/bin/agentos-team" --help
+"$scope/venv/bin/python" examples/local-team-demo.py --git /usr/bin/git
+```
+
+This demonstration uses two real harmless local CLI processes in separate Git worktrees, stable participant sessions, an explicitly delivered direct message, receipts, result association and checkpoints. It reopens the participant and cancels pending work before launch. No provider or remote runner is needed. See [local runner](docs/localrunner.md) and [local coordination](docs/localcontrol.md). This is an explicit operator interface, not autonomous delegation or live termination of a running provider.
 
 ## Runtime guarantees and important limits
 

@@ -47,6 +47,8 @@ operator; they are labels, not secrets, provider configurations or a separate
 identity system. `valid(project, role, session)` implements the existing
 registry's SessionRegistry protocol.
 
+A logical team project can use a separate Runtime slot per participant. Register an explicit trusted slot with `register_slot(session_id, slot, trusted=True)`; the slot must be in the logical project namespace, uniquely assigned to that participant, and separately approved for the exact team and role. This binding is durable and never creates authority grants. Existing same-project tasks retain their semantics.
+
 In protected mode the caller must first register the appropriate project/team/
 role grants with the existing Authority. Bind work after the existing
 Coordinator or runner has bound the exact approved Runtime task. LocalControl

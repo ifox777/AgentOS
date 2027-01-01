@@ -27,8 +27,9 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn('agentos/cli.py', z.namelist())
                 self.assertIn('agentos/authority.py', z.namelist())
                 self.assertIn('agentos/service.py', z.namelist())
+                self.assertIn('agentos/localteam.py', z.namelist())
                 self.assertNotIn('README.md', z.namelist())
-                self.assertIn(b'agentos = agentos.cli:main', z.read('agentos_local-0.2.0.dev1.dist-info/entry_points.txt'))
+                self.assertIn(b'agentos = agentos.cli:main', z.read('agentos_local-0.3.0.dev1.dist-info/entry_points.txt'))
 
     def test_standard_sdist_allowlist_and_fixed_modes(self):
         import importlib.util
@@ -42,9 +43,9 @@ class PackagingTests(unittest.TestCase):
             build.build_sdist(temp)
             self.assertEqual(digest,hashlib.sha256(path.read_bytes()).digest())
             with tarfile.open(path,'r:gz') as archive:
-                files={x.name.removeprefix('agentos_local-0.2.0.dev1/'):x for x in archive.getmembers()}
+                files={x.name.removeprefix('agentos_local-0.3.0.dev1/'):x for x in archive.getmembers()}
                 self.assertEqual(set(files),set(build.allowed)|{'PKG-INFO'})
-                self.assertEqual(len(build.allowed),43)
+                self.assertEqual(len(build.allowed),53)
                 self.assertEqual(files['examples/codex-live-demo.py'].mode,0o755)
-                self.assertTrue(all(x.mode==0o644 for key,x in files.items() if key!='examples/codex-live-demo.py'))
+                self.assertTrue(all(x.mode==0o644 for key,x in files.items() if key not in build.EXECUTABLES))
                 self.assertTrue(all(x.isfile() and x.uid==x.gid==x.mtime==0 for x in files.values()))
