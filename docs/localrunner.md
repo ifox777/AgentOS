@@ -72,16 +72,32 @@ remain Runtime behavior. Task output is available via `Runtime.result(id)`.
 Use distinct state directories if state-wide dispatch is not desired.
 
 `cancel_pending(id)` cancels an owned queued/claimed task only before an
-attempt has started, under the existing attempt lock and transaction. The
-existing generation and attempt are retained; the terminal `cancelled`
-event is available for ordinary per-consumer receipt and ACK. No subprocess
-result is fabricated. This state is not retryable, and the current service
-does not forward cancellation events. The operator may cancel pending work
-after role revocation. Running tasks are **not** forcibly cancelled by this
-interface: it never signals a process based on a recorded PID, which may be
-stale. Use the existing bounded execution timeout; running cancellation
-needs a separate Runtime-owned process lifecycle change. Uncertain external
-effects still require explicit reconciliation/retry decisions.
+attempt has started, under the existing attempt lock and transaction.
+`cancel(id)` also records an idempotent request for the exact active
+attempt and generation. A running task stays running with
+`cancel_requested: true` until its worker observes the request. The
+worker checks before spawning, around launch authorization, and during
+execution. It signals only its own live child process group, confirms
+the direct child's exit using its process handle, and persists the
+result before terminal cancellation. The operator never signals a
+recorded PID. Use `agentos runtime-cancel TASK --attempt ATTEMPT
+--generation GENERATION` for explicitly identified Runtime work, or
+`agentos-team --data-dir STATE cancel --worktree-root ROOT --git
+ABSOLUTE_GIT TASK` for an owned local slot.
+
+A pending cancellation has no fabricated subprocess result. For active
+cancellations the artifact records whether a child spawned, whether its
+exit was confirmed, whether execution was granted, and its return code.
+An already persisted normal result takes precedence. If the worker is
+lost without exit evidence, reconciliation leaves the outcome uncertain;
+it does not automatically retry. Repeated cancellation preserves the
+terminal result and event. Cancelled work is not retryable. Cancellation
+does not roll back side effects or guarantee termination of escaped
+descendants, external services, or provider execution. The operator may
+cancel owned work after role revocation; terminal delivery still requires
+the existing delivery approval. The service forwards terminal cancelled
+events with the same receipt and ACK semantics, including pending
+cancellations with no artifact.
 
 ## Cleanup
 

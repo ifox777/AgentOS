@@ -70,7 +70,7 @@ def process(rt):
     # On a restart, a launched adapter without a persisted result has an unknown effect.
     with rt.transaction():
         rt.db.execute("UPDATE service_delivery SET state='unknown', detail='adapter outcome unknown; explicit resolution required' WHERE state='started'")
-    rows = rt.db.execute("SELECT rowid, * FROM events WHERE kind IN ('completed','failed','uncertain') ORDER BY rowid").fetchall()
+    rows = rt.db.execute("SELECT rowid, * FROM events WHERE kind IN ('completed','failed','uncertain','cancelled') ORDER BY rowid").fetchall()
     for event in rows:
         prior = rt.db.execute('SELECT state FROM service_delivery WHERE event=?', (event['id'],)).fetchone()
         if prior and prior['state'] == 'success':

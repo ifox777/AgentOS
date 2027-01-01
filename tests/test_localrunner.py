@@ -126,6 +126,41 @@ class LocalRunnerTest(unittest.TestCase):
         self.runner.cancel_pending(first['id'])
         self.runner.cleanup('slot')
 
+    def test_cancel_owned_task_through_local_team_cli(self):
+        import json
+        import time
+        path = self.prepare('slot')
+        code = ('from pathlib import Path; import time; '
+                'Path("started.txt").write_text("one"); time.sleep(5); Path("finished.txt").touch()')
+        task = self.submit('slot', 'cancel-active', [sys.executable,'-c',code])
+        root = Path(__file__).resolve().parents[1]
+        sup = subprocess.Popen([sys.executable,'-m','agentos','--data-dir',str(self.state),'supervise','--once'],
+                                cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            end = time.monotonic()+8
+            while not (path/'started.txt').exists() and time.monotonic()<end:
+                time.sleep(.025)
+            self.assertTrue((path/'started.txt').exists())
+            result=json.loads(subprocess.check_output([sys.executable,'-m','agentos.localteam',
+                '--data-dir',str(self.state),'cancel','--worktree-root',str(self.root/'worktrees'),
+                '--git',self.git,task['id']],cwd=root,text=True,timeout=10))
+            self.assertTrue(result['cancel_requested'])
+            sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode,0)
+            self.assertEqual(self.runner.cancel(task['id'])['state'],'cancelled')
+            with Runtime(self.state) as rt:
+                self.assertTrue(rt.result(task['id'])['child_exit_confirmed'])
+            self.assertEqual((path/'started.txt').read_text(),'one')
+            self.assertFalse((path/'finished.txt').exists())
+        finally:
+            # The synthetic command is finite even on a failed assertion.
+            try: sup.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                sup.kill()
+                sup.communicate(timeout=10)
+        (path/'started.txt').unlink()
+        self.runner.cleanup('slot')
+
     def test_timeout_and_explicit_retry(self):
         path = self.prepare('slot')
         task = self.submit('slot', 'timeout', [sys.executable, '-c', 'import time; time.sleep(2)'], timeout=0.25)

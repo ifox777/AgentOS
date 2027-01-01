@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import sqlite3
 import stat
@@ -14,7 +15,7 @@ import threading
 import time
 import uuid
 
-from .adapters import ProcessRequest, run
+from .adapters import ProcessCancelled, ProcessRequest, run
 
 
 SCHEMA = """
@@ -293,7 +294,57 @@ class Runtime:
             (task, result["generation"]),
         ).fetchone():
             result["blocked_reason"] = "local_approval_required"
+        if self.cancel_requested(task, result["attempt"], result["generation"]):
+            result["cancel_requested"] = True
         return result
+
+    def cancel_requested(self, task, attempt, generation):
+        row = self.db.execute(
+            "SELECT payload FROM events WHERE task=? AND generation=? AND kind='cancel_requested'",
+            (task, generation),
+        ).fetchone()
+        if row is None:
+            return False
+        if json.loads(row["payload"]).get("attempt") != attempt:
+            raise ValueError("cancellation identity mismatch")
+        return True
+
+    def request_cancel(self, task, attempt, generation, *, pending_only=False):
+        """Request cancellation of an exact local attempt; never signal a recorded PID.
+
+        The trusted local operator can stop owned work even after revocation.
+        Only a worker controlling its actual child may confirm an active stop.
+        """
+        if type(generation) is not int or generation < 1:
+            raise ValueError("invalid generation")
+        with self.transaction():
+            current = self.status(task)
+            if (current["attempt"], current["generation"]) != (attempt, generation):
+                raise ValueError("stale cancellation")
+            state = current["state"]
+            if state == "cancelled":
+                return current
+            if pending_only and state not in ("queued", "claimed"):
+                raise ValueError("only unstarted attempts may be cancelled")
+            if state in ("queued", "claimed"):
+                if current["worker_pid"] is not None or current["process_pid"] is not None or current["launch_gate"]:
+                    raise ValueError("unstarted cancellation not confirmed")
+                self.db.execute("UPDATE attempts SET state='cancelled' WHERE id=?", (attempt,))
+                self.db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (task,))
+                self.event(task, generation, "cancelled",
+                           {"attempt": attempt, "reason": "operator_cancelled_before_start",
+                            "child_spawned": False, "child_exit_confirmed": False})
+            elif state == "running":
+                self.event(task, generation, "cancel_requested", {"attempt": attempt})
+            elif state in ("completed", "failed"):
+                # The actual finalized result wins, and nothing is overwritten.
+                return current
+            elif state == "uncertain" and current.get("cancel_requested"):
+                # No worker exit evidence: preserve the unresolved intent.
+                return current
+            else:
+                raise ValueError("cancellation cannot be confirmed for this state")
+        return self.status(task)
 
     def start_denied(self, task, attempt):
         with self.transaction():
@@ -421,27 +472,46 @@ class Runtime:
         payload, digest = self.read_result(attempt)
         if (payload.get("task"), payload.get("attempt"), payload.get("generation")) != (task, attempt, generation):
             raise ValueError("result identity mismatch")
-        if payload.get("state") not in ("completed", "failed"):
+        if payload.get("state") not in ("completed", "failed", "cancelled"):
             raise ValueError("invalid result status")
         with self.transaction():
             row = self.db.execute(
-                "SELECT state,result_hash FROM attempts WHERE id=? AND task=? AND generation=?",
+                "SELECT state,result_hash,process_pid,launch_gate FROM attempts WHERE id=? AND task=? AND generation=?",
                 (attempt, task, generation),
             ).fetchone()
             current = self.db.execute("SELECT state,generation FROM tasks WHERE id=?", (task,)).fetchone()
             if not row or not current or current["generation"] != generation:
                 raise ValueError("stale result")
-            if row["state"] in ("completed", "failed") and row["result_hash"] == digest:
+            if row["state"] in ("completed", "failed", "cancelled") and row["result_hash"] == digest:
                 return
             if row["state"] != "running" or current["state"] != "running":
                 raise ValueError("stale result")
+            event_payload = {"attempt": attempt, "result_hash": digest}
+            if payload["state"] == "cancelled":
+                if not self.cancel_requested(task, attempt, generation):
+                    raise ValueError("cancelled result requires durable cancellation intent")
+                spawned = payload.get("child_spawned")
+                exited = payload.get("child_exit_confirmed")
+                granted = payload.get("grant_sent")
+                code = payload.get("returncode")
+                if any(type(value) is not bool for value in (spawned, exited, granted)):
+                    raise ValueError("invalid cancellation receipt")
+                if spawned:
+                    if row["process_pid"] is None or row["launch_gate"] not in (2,3) or not exited or type(code) is not int:
+                        raise ValueError("cancelled child exit not confirmed")
+                    if granted and (row["launch_gate"] != 3 or code != -signal.SIGKILL):
+                        raise ValueError("cancelled granted child exit not confirmed")
+                elif row["process_pid"] is not None or row["launch_gate"] != 2 or exited or granted or code is not None:
+                    raise ValueError("cancelled unstarted result mismatch")
+                event_payload.update(child_spawned=spawned, child_exit_confirmed=exited,
+                                     reason="operator_cancelled")
             self.db.execute("UPDATE attempts SET state=?,result_hash=? WHERE id=?", (payload["state"], digest, attempt))
             self.db.execute("UPDATE tasks SET state=? WHERE id=? AND generation=?", (payload["state"], task, generation))
-            self.event(task, generation, payload["state"], {"attempt": attempt, "result_hash": digest})
+            self.event(task, generation, payload["state"], event_payload)
 
     def result(self, task):
         row = self.status(task)
-        if row["state"] not in ("completed", "failed") or row["result_hash"] is None:
+        if row["state"] not in ("completed", "failed", "cancelled") or row["result_hash"] is None:
             raise ValueError("no finalized result")
         payload, digest = self.read_result(row["attempt"])
         if digest != row["result_hash"] or (payload.get("task"), payload.get("attempt"), payload.get("generation")) != (task, row["attempt"], row["generation"]):
@@ -571,9 +641,18 @@ def worker(data_dir, attempt):
                 ProcessRequest(tuple(json.loads(row["argv"])), str(workspace), env, row["timeout"]),
                 on_spawn=lambda pid: runtime.process_started(task, attempt, generation, pid),
                 on_grant=lambda pid: runtime.authorize_launch(task, attempt, generation, pid),
+                should_cancel=lambda: runtime.cancel_requested(task, attempt, generation),
             )
             payload.update(state="completed" if result.returncode == 0 else "failed",
                            returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        except ProcessCancelled as exc:
+            # The adapter returns this receipt only before spawning or after
+            # waiting for the actual owned subprocess; it is not PID inference.
+            result = exc.result
+            payload.update(state="cancelled", reason="operator_cancelled",
+                           child_spawned=result is not None, child_exit_confirmed=result is not None,
+                           grant_sent=exc.grant_sent, returncode=result.returncode if result else None,
+                           stdout=result.stdout if result else "", stderr=result.stderr if result else "")
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             payload.update(state="failed", returncode=None, stdout="", stderr="", error=type(exc).__name__)
         runtime.persist_result(attempt, payload)

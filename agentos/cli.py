@@ -46,6 +46,8 @@ def runtime_command(args, command_argv):
             return {"ok": True}
         if args.command == "runtime-retry":
             return runtime.retry(args.task, args.accept_possible_duplicate_effects)
+        if args.command == "runtime-cancel":
+            return runtime.request_cancel(args.task, args.attempt, args.generation)
         raise ValueError("invalid runtime command")
 
 
@@ -86,6 +88,7 @@ def main(argv=None):
         a=s.add_parser(name); a.add_argument('event'); a.add_argument('--consumer',required=True)
     s.add_parser('runtime-reconcile')
     a=s.add_parser('runtime-retry'); a.add_argument('task'); a.add_argument('--accept-possible-duplicate-effects',action='store_true')
+    a=s.add_parser('runtime-cancel'); a.add_argument('task'); a.add_argument('--attempt',required=True); a.add_argument('--generation',type=int,required=True)
     a=s.add_parser('_runtime-worker'); a.add_argument('attempt')
     raw=list(sys.argv[1:] if argv is None else argv)
     command_argv=None
@@ -137,7 +140,7 @@ def main(argv=None):
                 elif args.command=='route-show': result=coordinator.route(args.project,args.key)
                 else: result=coordinator.submit(args.project,args.workspace,args.key,args.catalog,args.request,command_argv,args.timeout,args.team,args.role)
             finally: coordinator.close()
-        elif args.command in ('submit','supervise','task-status','task-result','runtime-events','runtime-consume','runtime-ack','runtime-reconcile','runtime-retry','_runtime-worker'):
+        elif args.command in ('submit','supervise','task-status','task-result','runtime-events','runtime-consume','runtime-ack','runtime-reconcile','runtime-retry','runtime-cancel','_runtime-worker'):
             result=runtime_command(args,command_argv)
         else:
             store=Store(Path(args.data_dir)/'ledger.sqlite3')

@@ -34,14 +34,14 @@ def main(argv=None):
     for x in ("session","key","summary","next_step"): a.add_argument(x)
     a.add_argument("--task"); a.add_argument("--through",type=int,default=0)
     a=s.add_parser("record-result"); a.add_argument("session"); a.add_argument("key"); a.add_argument("task")
-    for verb in ("prepare","submit","run","cancel-pending","cleanup"):
+    for verb in ("prepare","submit","run","cancel-pending","cancel","cleanup"):
         a=s.add_parser(verb); a.add_argument("--worktree-root",required=True); a.add_argument("--git",required=True)
         if verb in ("prepare","submit"):
             a.add_argument("session"); a.add_argument("slot"); a.add_argument("--trust-local",action="store_true")
         if verb=="prepare": a.add_argument("repo"); a.add_argument("revision")
         if verb=="submit":
             a.add_argument("key"); a.add_argument("--timeout",type=float,default=30)
-        if verb=="cancel-pending": a.add_argument("task")
+        if verb in ("cancel-pending","cancel"): a.add_argument("task")
         if verb=="cleanup": a.add_argument("slot")
     raw=list(sys.argv[1:] if argv is None else argv)
     command_args=[]
@@ -50,9 +50,12 @@ def main(argv=None):
     args=p.parse_args(raw)
     if command_args and args.command!="submit": p.error("command argv only accepted by submit")
     try:
-        if args.command in ("run","cancel-pending","cleanup"):
+        if args.command in ("run","cancel-pending","cancel","cleanup"):
             runner=LocalRunner(args.data_dir,args.worktree_root,git=args.git)
-            result=runner.run_once() if args.command=="run" else (runner.cancel_pending(args.task) if args.command=="cancel-pending" else runner.cleanup(args.slot))
+            if args.command=="run": result=runner.run_once()
+            elif args.command=="cancel-pending": result=runner.cancel_pending(args.task)
+            elif args.command=="cancel": result=runner.cancel(args.task)
+            else: result=runner.cleanup(args.slot)
         else:
             with LocalControl(args.data_dir) as c:
                 v=args.command

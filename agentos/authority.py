@@ -164,7 +164,7 @@ def check_start(data_dir, task_id, runtime=None):
 
 def check_terminal(runtime, event):
     task = runtime.status(event['task'])
-    if task['generation'] != event['generation'] or task['state'] != event['kind'] or event['kind'] not in ('completed','failed','uncertain'):
+    if task['generation'] != event['generation'] or task['state'] != event['kind'] or event['kind'] not in ('completed','failed','uncertain','cancelled'):
         raise ValueError('terminal event is no longer current')
     return task
 

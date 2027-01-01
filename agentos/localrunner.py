@@ -140,12 +140,7 @@ class LocalRunner:
         # result hashing, reconciliation and delivery receipts.
         return supervise(self.data_dir)
 
-    def cancel_pending(self, task_id):
-        """Cancel an unstarted owned task, preserving generation and receipt.
-
-        The operator may stop queued work even when its grant was revoked.
-        A running attempt is not signalled by an unverified recorded PID.
-        """
+    def _cancel_owned(self, task_id, *, pending_only):
         with Runtime(self.data_dir) as rt:
             old = rt.status(task_id)
             with self._slot(old['project']) as (marker, path):
@@ -153,23 +148,20 @@ class LocalRunner:
                 registered = rt.db.execute('SELECT workspace FROM projects WHERE id=?', (old['project'],)).fetchone()
                 if registered is None or registered['workspace'] != str(path):
                     raise ValueError('runtime workspace mismatch')
-                with rt.attempt_lock(old['attempt']) as acquired:
-                    if not acquired:
-                        raise ValueError('worker owns attempt; cancellation not confirmed')
-                    with rt.transaction():
-                        current = rt.status(task_id)
-                        if current['attempt'] != old['attempt']:
-                            raise ValueError('attempt changed')
-                        if current['state'] == 'cancelled':
-                            return current
-                        if current['state'] not in ('queued', 'claimed'):
-                            raise ValueError('only unstarted attempts may be cancelled')
-                        rt.db.execute("UPDATE attempts SET state='cancelled' WHERE id=?",
-                                      (current['attempt'],))
-                        rt.db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (task_id,))
-                        rt.event(task_id, current['generation'], 'cancelled',
-                                 {'attempt': current['attempt'], 'reason': 'operator_cancelled_before_start'})
-                    return rt.status(task_id)
+                if pending_only:
+                    with rt.attempt_lock(old['attempt']) as acquired:
+                        if not acquired:
+                            raise ValueError('worker owns attempt; cancellation not confirmed')
+                        return rt.request_cancel(task_id, old['attempt'], old['generation'], pending_only=True)
+                return rt.request_cancel(task_id, old['attempt'], old['generation'])
+
+    def cancel_pending(self, task_id):
+        """Cancel an owned unstarted task; retain the attempt and generation."""
+        return self._cancel_owned(task_id, pending_only=True)
+
+    def cancel(self, task_id):
+        """Request cancellation of exact owned work without signalling a stored PID."""
+        return self._cancel_owned(task_id, pending_only=False)
 
     def cleanup(self, project):
         """Remove only an owned, clean checkout with no unresolved tasks."""

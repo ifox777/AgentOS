@@ -89,6 +89,161 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotIn(eid, [e["id"] for e in self.call("runtime-events", "--consumer", "director")])
         self.assertIn(eid, [e["id"] for e in self.call("runtime-events", "--consumer", "qa")])
 
+    def cancel(self, job):
+        return self.call("runtime-cancel", job["id"], "--attempt", job["attempt"],
+                         "--generation", str(job["generation"]))
+
+    def test_cancel_before_start_is_terminal_without_fabricated_result(self):
+        job = self.submit("from pathlib import Path; Path('effect').touch()")
+        first = self.cancel(job)
+        self.assertEqual(first["state"], "cancelled")
+        self.assertEqual(first, self.cancel(job))
+        self.assertEqual(self.call("supervise", "--once")["workers_launched"], 0)
+        self.assertFalse((self.workspace/"effect").exists())
+        self.assertIsNone(self.status(job["id"])["result_hash"])
+        events = self.call("runtime-events", "--consumer", "director")
+        self.assertEqual(sum(e["kind"] == "cancelled" for e in events), 1)
+        result = subprocess.run(self.command("task-result",job["id"]),cwd=ROOT,
+                                env=self.env,capture_output=True,text=True)
+        self.assertNotEqual(result.returncode,0)
+
+    def test_active_cancel_waits_owned_child_and_delivers_once_after_reopen(self):
+        from agentos.runtime import Runtime
+        from agentos import service
+        code = ("from pathlib import Path; import time; "
+                "Path('begun').write_text('one'); time.sleep(6); Path('finished').touch()")
+        job = self.submit(code)
+        adapter = self.base/"adapter.py"
+        log = self.base/"handoffs"
+        adapter.write_text("import sys\nwith open(sys.argv[1],'a') as f:f.write(sys.argv[2]+'\\n')\n")
+        service.configure(self.data,"demo",[sys.executable,str(adapter),str(log),"{event}"],True)
+        supervisor = self.start("supervise","--once")
+        self.wait_for(lambda:(self.workspace/"begun").exists(),"synthetic subprocess did not run")
+        request = self.cancel(job)
+        self.assertIn(request["state"],("running","cancelled"))
+        self.assertTrue(request["cancel_requested"])
+        self.assertTrue(self.cancel(job)["cancel_requested"])
+        supervisor.communicate(timeout=10)
+        self.assertEqual(supervisor.returncode,0)
+        state=self.status(job["id"])
+        self.assertEqual(state["state"],"cancelled")
+        result=self.call("task-result",job["id"])
+        self.assertTrue(result["child_spawned"])
+        self.assertTrue(result["child_exit_confirmed"])
+        self.assertTrue(result["grant_sent"])
+        self.assertEqual(result["returncode"],-signal.SIGKILL)
+        self.assertEqual((self.workspace/"begun").read_text(),"one")
+        self.assertFalse((self.workspace/"finished").exists())
+        self.assertEqual(self.cancel(job)["result_hash"],state["result_hash"])
+        self.call("runtime-reconcile")
+        self.assertEqual(self.call("supervise","--once")["workers_launched"],0)
+        with Runtime(self.data) as runtime:
+            events=[e for e in runtime.events("director") if e["task"]==job["id"]]
+            self.assertEqual(sum(e["kind"]=="cancel_requested" for e in events),1)
+            terminal=[e for e in events if e["kind"]=="cancelled"]
+            self.assertEqual(len(terminal),1)
+            event=terminal[0]["id"]
+            self.assertEqual(runtime.result(job["id"]),result)
+            service.process(runtime)
+            self.assertEqual(log.read_text().splitlines(),[event])
+            receipt=runtime.db.execute("SELECT receipt,acked FROM receipts WHERE event=? AND consumer=?",
+                                       (event,service.CONSUMER)).fetchone()
+            self.assertEqual(receipt["acked"],1)
+            # Success was durable; a missing ACK must be repaired without replay.
+            runtime.db.execute("UPDATE receipts SET acked=0 WHERE event=? AND consumer=?",
+                               (event,service.CONSUMER))
+        with Runtime(self.data) as runtime:
+            runtime.reconcile()
+            service.process(runtime)
+            replay=runtime.db.execute("SELECT receipt,acked FROM receipts WHERE event=? AND consumer=?",
+                                      (event,service.CONSUMER)).fetchone()
+            self.assertEqual((replay["receipt"],replay["acked"]),(receipt["receipt"],1))
+            self.assertEqual(log.read_text().splitlines(),[event])
+
+    def test_cancel_after_begin_before_spawn_leaves_no_child(self):
+        from agentos.runtime import Runtime,worker
+        from unittest.mock import patch
+        job=self.submit("from pathlib import Path; Path('not-allowed').touch()")
+        with Runtime(self.data) as runtime:
+            runtime.claim()
+        original=Runtime.begin
+        def begin_then_cancel(runtime,attempt,**kwargs):
+            row=original(runtime,attempt,**kwargs)
+            if row:
+                runtime.request_cancel(row["id"],attempt,row["generation"])
+            return row
+        with patch.object(Runtime,"begin",begin_then_cancel):
+            worker(self.data,job["attempt"])
+        result=self.call("task-result",job["id"])
+        self.assertEqual(result["state"],"cancelled")
+        self.assertFalse(result["child_spawned"])
+        self.assertFalse(result["child_exit_confirmed"])
+        self.assertFalse(result["grant_sent"])
+        self.assertIsNone(result["returncode"])
+        self.assertFalse((self.workspace/"not-allowed").exists())
+
+    def test_cancel_waiting_wrapper_never_grants_execution(self):
+        from agentos.runtime import Runtime,worker
+        from unittest.mock import patch
+        job=self.submit("from pathlib import Path; Path('not-allowed').touch()")
+        with Runtime(self.data) as runtime:
+            runtime.claim()
+        original=Runtime.process_started
+        def receipt_then_cancel(runtime,task,attempt,generation,pid):
+            result=original(runtime,task,attempt,generation,pid)
+            runtime.request_cancel(task,attempt,generation)
+            return result
+        with patch.object(Runtime,"process_started",receipt_then_cancel):
+            worker(self.data,job["attempt"])
+        result=self.call("task-result",job["id"])
+        self.assertEqual(result["state"],"cancelled")
+        self.assertTrue(result["child_spawned"])
+        self.assertTrue(result["child_exit_confirmed"])
+        self.assertFalse(result["grant_sent"])
+        self.assertFalse((self.workspace/"not-allowed").exists())
+        self.assertFalse(any(e["kind"]=="launch_authorized" for e in self.call("runtime-events","--consumer","director")))
+
+    def test_cancel_racing_durable_natural_result_never_overwrites_it(self):
+        from agentos.runtime import Runtime,worker
+        from unittest.mock import patch
+        job=self.submit("print('completed naturally')")
+        with Runtime(self.data) as runtime:
+            runtime.claim()
+        # Real finite subprocess completes and writes its artifact. Delay only finalization.
+        with patch.object(Runtime,"finalize"):
+            worker(self.data,job["attempt"])
+        with Runtime(self.data) as runtime:
+            payload,digest=runtime.read_result(job["attempt"])
+            self.assertEqual(payload["state"],"completed")
+            self.assertEqual(runtime.status(job["id"])["state"],"running")
+            self.assertEqual(runtime.request_cancel(job["id"],job["attempt"],job["generation"])["state"],"running")
+        with Runtime(self.data) as runtime:
+            runtime.reconcile()
+            state=runtime.status(job["id"])
+            self.assertEqual((state["state"],state["result_hash"]),("completed",digest))
+            self.assertEqual(runtime.result(job["id"]),payload)
+            current=runtime.request_cancel(job["id"],job["attempt"],job["generation"])
+            self.assertEqual(current,state)
+            self.assertEqual(sum(e["kind"]=="completed" for e in runtime.events("director")),1)
+            self.assertEqual(sum(e["kind"]=="cancelled" for e in runtime.events("director")),0)
+
+    def test_lost_worker_with_cancel_intent_is_not_claimed_cancelled(self):
+        from agentos.runtime import Runtime
+        job=self.submit("print('never launched')")
+        with Runtime(self.data) as runtime:
+            runtime.claim()
+            self.assertIsNotNone(runtime.begin(job["attempt"],gated=True))
+            self.assertEqual(runtime.request_cancel(job["id"],job["attempt"],job["generation"])["state"],"running")
+        # No worker lock or persisted exit evidence. Reopening must not invent a result.
+        with Runtime(self.data) as runtime:
+            runtime.reconcile()
+            state=runtime.status(job["id"])
+            self.assertEqual(state["state"],"uncertain")
+            self.assertTrue(state["cancel_requested"])
+            self.assertEqual(runtime.request_cancel(job["id"],job["attempt"],job["generation"]),state)
+            self.assertFalse(any(e["kind"]=="cancelled" for e in runtime.events("director")))
+        self.assertEqual(self.call("supervise","--once")["workers_launched"],0)
+
     def test_supervisor_death_does_not_repeat_worker(self):
         job = self.submit(self.run_effect())
         supervisor = self.start("supervise", "--once")

@@ -20,3 +20,5 @@ Initial local ledger and CLI preview, offline packaging, privacy checks and expl
 - Integrate opt-in local role grants, guarded launch authorization, terminal-event delivery service with durable receipt and success-before-ACK recovery, and a dependency-free PEP 517 build backend. Include equivalent English and Russian onboarding.
 
 - Add local participant sessions, explicit trusted worktree slots, direct message receipts, checkpoint/result associations, and an installed local-team command surface with an offline two-process demonstration.
+
+- Add idempotent local task cancellation requests, worker-confirmed child exit receipts, preservation of persisted normal completion, and terminal cancellation delivery through the existing durable receipt service.

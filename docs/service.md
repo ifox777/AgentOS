@@ -2,6 +2,15 @@
 
 This opt-in POSIX service consumes terminal runtime events from the local SQLite outbox. It does not start a provider, identify a person, install a system daemon, or automatically reopen a chat. A local operator explicitly binds one session and an executable adapter; the adapter is responsible for performing the intended resume and returning zero only after its own successful handoff. Its arguments are passed directly without a shell. Only complete argument tokens `{session}`, `{event}`, `{task}`, `{generation}` and `{receipt}` are substituted. The receipt is the stable consumer receipt recorded before invocation; the generation is the terminal event's generation. The session value is a local recorded identifier, not authentication.
 
+
+Terminal cancellation events also use the existing durable consumer receipt
+and ACK path. An adapter must inspect the event generation, current
+`task-status`, and `result_hash` before querying `task-result`: a
+pending cancellation has no subprocess artifact. Active cancellation may
+have a worker-confirmed direct child exit receipt, but neither a cancellation
+event nor an adapter ACK proves that an external provider or service stopped.
+The example below intentionally accepts successful completion only.
+
 Example with a deliberately harmless local adapter:
 
 ```sh
