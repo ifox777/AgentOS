@@ -119,6 +119,6 @@ class ConnectionOwnershipTest(unittest.TestCase):
 class PreviewVersionTest(unittest.TestCase):
     def test_version(self):
         import agentos
-        self.assertEqual(agentos.__version__, '0.1.0rc1')
+        self.assertEqual(agentos.__version__, '0.2.0.dev1')
         r=subprocess.run([sys.executable,'-m','agentos','--version'],capture_output=True,text=True)
-        self.assertEqual((r.returncode,r.stdout.strip()),(0,'0.1.0rc1'))
+        self.assertEqual((r.returncode,r.stdout.strip()),(0,'0.2.0.dev1'))

@@ -1,0 +1,508 @@
+"""Durable local execution runtime. POSIX only; trusted operator and filesystem."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from .adapters import ProcessRequest, run
+
+
+SCHEMA = """
+CREATE TABLE projects(id TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE);
+CREATE TABLE tasks(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), key TEXT NOT NULL,
+ argv TEXT NOT NULL, timeout REAL NOT NULL, generation INTEGER NOT NULL,
+ state TEXT NOT NULL, UNIQUE(project,key)
+);
+CREATE TABLE attempts(
+ id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), generation INTEGER NOT NULL,
+ state TEXT NOT NULL, worker_pid INTEGER, process_pid INTEGER, result_hash TEXT,
+ launch_gate INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(task,generation)
+);
+CREATE TABLE events(
+ id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), generation INTEGER NOT NULL,
+ kind TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(task,generation,kind)
+);
+CREATE TABLE receipts(
+ event TEXT NOT NULL REFERENCES events(id), consumer TEXT NOT NULL, receipt TEXT NOT NULL,
+ acked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(event,consumer)
+);
+"""
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def check_private(info, is_directory=False, single_link=False):
+    kind = stat.S_ISDIR if is_directory else stat.S_ISREG
+    if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("runtime path must be private, owned and of the expected type")
+    if single_link and info.st_nlink != 1:
+        raise ValueError("runtime file has unexpected hard links")
+
+
+def directory(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_private(path.lstat(), is_directory=True)
+    return path
+
+
+def private_open(path, flags, single_link=True):
+    try:
+        check_private(path.lstat(), single_link=single_link)
+    except FileNotFoundError:
+        if not flags & os.O_CREAT:
+            raise
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        actual = os.fstat(fd)
+        current = path.lstat()
+        check_private(actual, single_link=single_link)
+        check_private(current, single_link=single_link)
+        if (actual.st_dev, actual.st_ino) != (current.st_dev, current.st_ino):
+            raise ValueError("runtime path changed during open")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_private_result(path):
+    # Atomic publication briefly uses a second hard link in the same private
+    # directory. Results are read-only and validated by identity and hash.
+    fd = private_open(path, os.O_RDONLY, single_link=False)
+    with os.fdopen(fd, "rb") as stream:
+        limit = 16 * 1024 * 1024
+        if os.fstat(stream.fileno()).st_size > limit:
+            raise ValueError("oversized result")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("oversized result")
+        return data
+
+
+class Runtime:
+    def __init__(self, path):
+        supplied = Path(path).absolute()
+        if not supplied.name:
+            raise ValueError("runtime directory must be explicit")
+        # Canonicalize the parent (e.g. /tmp on macOS), never the state leaf.
+        # Reject static links for state, child directories, DB and SQLite sidecars.
+        self.root = directory(supplied.parent.resolve() / supplied.name)
+        self.results = directory(self.root / "results")
+        self.locks = directory(self.root / "locks")
+        db_path = self.root / "runtime.sqlite3"
+        fd = private_open(db_path, os.O_CREAT | os.O_RDWR)
+        try:
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(db_path) + suffix)
+                try:
+                    check_private(sidecar.lstat(), single_link=True)
+                except FileNotFoundError:
+                    pass
+            self.db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+            try:
+                current, actual = db_path.lstat(), os.fstat(fd)
+                check_private(current, single_link=True)
+                if (current.st_dev, current.st_ino) != (actual.st_dev, actual.st_ino):
+                    raise ValueError("runtime database changed during open")
+                self.db.row_factory = sqlite3.Row
+                self.db.execute("PRAGMA foreign_keys=ON")
+                # Full durability for a local disk, not a network filesystem.
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=FULL")
+                with self.transaction():
+                    version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 0:
+                        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                            raise ValueError("unversioned nonempty runtime database")
+                        for statement in SCHEMA.split(";"):
+                            if statement.strip():
+                                self.db.execute(statement)
+                        self.db.execute("PRAGMA user_version=2")
+                    elif version == 1:
+                        names = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if names != {'projects', 'tasks', 'attempts', 'events', 'receipts'}:
+                            raise ValueError("incompatible runtime schema")
+                        # Old attempts have no proof of a launch gate. Keep
+                        # their unknown-PID state conservatively blocked.
+                        columns = [row[1] for row in self.db.execute("PRAGMA table_info(attempts)")]
+                        if columns != ["id", "task", "generation", "state", "worker_pid", "process_pid", "result_hash"]:
+                            raise ValueError("incompatible runtime schema")
+                        self.db.execute("ALTER TABLE attempts ADD COLUMN launch_gate INTEGER NOT NULL DEFAULT 0")
+                        self.db.execute("PRAGMA user_version=2")
+                    elif version != 2:
+                        raise ValueError("unsupported runtime schema")
+            except BaseException:
+                self.db.close()
+                raise
+        finally:
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.db.close()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def event(self, task, generation, kind, payload):
+        self.db.execute(
+            "INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",
+            (uuid.uuid4().hex, task, generation, kind, canonical(payload)),
+        )
+
+    def submit(self, project, workspace, key, argv, timeout=30):
+        workspace = Path(workspace).resolve(strict=True)
+        if not workspace.is_dir() or workspace == self.root or self.root in workspace.parents or workspace in self.root.parents:
+            raise ValueError("unsafe workspace")
+        if not project or not key or not argv or not Path(argv[0]).is_absolute() or not 0 < timeout <= 300:
+            raise ValueError("explicit project, key, absolute executable and bounded timeout required")
+        encoded = canonical(list(argv))
+        with self.transaction():
+            existing = self.db.execute("SELECT workspace FROM projects WHERE id=?", (project,)).fetchone()
+            if existing:
+                if existing["workspace"] != str(workspace):
+                    raise ValueError("project workspace changed")
+            else:
+                for row in self.db.execute("SELECT workspace FROM projects"):
+                    other = Path(row["workspace"])
+                    if other == workspace or other in workspace.parents or workspace in other.parents:
+                        raise ValueError("overlapping workspaces")
+                self.db.execute("INSERT INTO projects VALUES(?,?)", (project, str(workspace)))
+            row = self.db.execute("SELECT * FROM tasks WHERE project=? AND key=?", (project, key)).fetchone()
+            if row:
+                if row["argv"] != encoded or row["timeout"] != timeout:
+                    raise ValueError("idempotency key already used")
+                task = row["id"]
+            else:
+                task, attempt = uuid.uuid4().hex, uuid.uuid4().hex
+                self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,1,'queued')", (task, project, key, encoded, timeout))
+                self.db.execute("INSERT INTO attempts VALUES(?,?,1,'queued',NULL,NULL,NULL,0)", (attempt, task))
+                self.event(task, 1, "queued", {"attempt": attempt})
+        return self.status(task)
+
+    def status(self, task):
+        row = self.db.execute(
+            """SELECT t.id,t.project,t.generation,t.state,a.id AS attempt,a.worker_pid,a.process_pid,a.result_hash,a.launch_gate
+               FROM tasks t JOIN attempts a ON a.task=t.id AND a.generation=t.generation WHERE t.id=?""",
+            (task,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown task")
+        return dict(row)
+
+    def claim(self):
+        """A claim is durable; duplicate worker launches are fenced by the attempt lock/CAS."""
+        with self.transaction():
+            rows = self.db.execute(
+                """SELECT t.id,t.generation,a.id AS attempt FROM tasks t
+                   JOIN attempts a ON a.task=t.id AND a.generation=t.generation
+                   WHERE t.state IN ('queued','claimed') ORDER BY t.rowid"""
+            ).fetchall()
+            for row in rows:
+                self.db.execute("UPDATE tasks SET state='claimed' WHERE id=? AND state='queued'", (row["id"],))
+                self.db.execute("UPDATE attempts SET state='claimed' WHERE id=? AND state='queued'", (row["attempt"],))
+                self.event(row["id"], row["generation"], "claimed", {"attempt": row["attempt"]})
+        return [dict(row) for row in rows]
+
+    @contextlib.contextmanager
+    def attempt_lock(self, attempt):
+        # IDs originate from the ledger, never arbitrary caller path fragments.
+        if len(attempt) != 32 or any(ch not in "0123456789abcdef" for ch in attempt):
+            raise ValueError("invalid attempt")
+        fd = private_open(self.locks / (attempt + ".lock"), os.O_CREAT | os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+        finally:
+            os.close(fd)
+
+    def begin(self, attempt, *, gated=False):
+        with self.transaction():
+            row = self.db.execute(
+                """SELECT t.id,t.argv,t.timeout,t.generation,p.workspace,a.id AS attempt FROM attempts a
+                   JOIN tasks t ON t.id=a.task AND t.generation=a.generation
+                   JOIN projects p ON p.id=t.project
+                   WHERE a.id=? AND a.state='claimed' AND t.state='claimed'""",
+                (attempt,),
+            ).fetchone()
+            if row is None:
+                return None
+            self.db.execute("UPDATE attempts SET state='running', worker_pid=?, launch_gate=? WHERE id=?", (os.getpid(), 2 if gated else 0, attempt))
+            self.db.execute("UPDATE tasks SET state='running' WHERE id=? AND generation=?", (row["id"], row["generation"]))
+            self.event(row["id"], row["generation"], "running", {"attempt": attempt, "worker_pid": os.getpid()})
+            return dict(row)
+
+    def process_started(self, task, attempt, generation, pid):
+        if not isinstance(pid, int) or pid <= 0:
+            raise ValueError("invalid process receipt")
+        with self.transaction():
+            row = self.db.execute(
+                """UPDATE attempts SET process_pid=? WHERE id=? AND task=? AND generation=? AND state='running' AND launch_gate IN (2,3) AND (process_pid IS NULL OR process_pid=?)
+                   AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND generation=? AND state='running')""",
+                (pid, attempt, task, generation, pid, task, generation),
+            )
+            if row.rowcount != 1:
+                raise ValueError("stale worker")
+            self.event(task, generation, "process_started", {"attempt": attempt, "pid": pid, "launch_gate": 2})
+        return True
+
+    def authorize_launch(self, task, attempt, generation, pid):
+        # Gate values: 0 legacy; 1 prior receipt-only protocol; 2 grant not
+        # authorized; 3 grant authorization committed (may have executed).
+        with self.transaction():
+            row = self.db.execute(
+                """UPDATE attempts SET launch_gate=3 WHERE id=? AND task=? AND generation=? AND state='running'
+                   AND launch_gate IN (2,3) AND process_pid=?
+                   AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND generation=? AND state='running')""",
+                (attempt, task, generation, pid, task, generation),
+            )
+            if row.rowcount != 1:
+                raise ValueError("stale or unbound launch authorization")
+            self.event(task, generation, "launch_authorized", {"attempt": attempt, "pid": pid})
+        # Adapter writes the pipe grant only after this transaction commits.
+        return True
+
+    def persist_result(self, attempt, payload):
+        """Persist a result before finalizing its ledger row. A crash may leave this file only."""
+        target = self.results / (attempt + ".json")
+        content = canonical(payload).encode("ascii")
+        try:
+            previous = read_private_result(target)
+        except FileNotFoundError:
+            pass
+        else:
+            if previous != content:
+                raise ValueError("conflicting result")
+            return
+        fd, scratch = tempfile.mkstemp(dir=self.results, prefix=".result-")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # No overwrite: another result for this attempt must compare exactly.
+            try:
+                os.link(scratch, target)
+            except FileExistsError:
+                if read_private_result(target) != content:
+                    raise ValueError("conflicting result")
+            dirfd = os.open(self.results, os.O_RDONLY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+        finally:
+            os.unlink(scratch)
+
+    def read_result(self, attempt):
+        data = read_private_result(self.results / (attempt + ".json"))
+        payload = json.loads(data)
+        if not isinstance(payload, dict):
+            raise ValueError("invalid result payload")
+        return payload, hashlib.sha256(data).hexdigest()
+
+    def finalize(self, task, attempt, generation):
+        payload, digest = self.read_result(attempt)
+        if (payload.get("task"), payload.get("attempt"), payload.get("generation")) != (task, attempt, generation):
+            raise ValueError("result identity mismatch")
+        if payload.get("state") not in ("completed", "failed"):
+            raise ValueError("invalid result status")
+        with self.transaction():
+            row = self.db.execute(
+                "SELECT state,result_hash FROM attempts WHERE id=? AND task=? AND generation=?",
+                (attempt, task, generation),
+            ).fetchone()
+            current = self.db.execute("SELECT state,generation FROM tasks WHERE id=?", (task,)).fetchone()
+            if not row or not current or current["generation"] != generation:
+                raise ValueError("stale result")
+            if row["state"] in ("completed", "failed") and row["result_hash"] == digest:
+                return
+            if row["state"] != "running" or current["state"] != "running":
+                raise ValueError("stale result")
+            self.db.execute("UPDATE attempts SET state=?,result_hash=? WHERE id=?", (payload["state"], digest, attempt))
+            self.db.execute("UPDATE tasks SET state=? WHERE id=? AND generation=?", (payload["state"], task, generation))
+            self.event(task, generation, payload["state"], {"attempt": attempt, "result_hash": digest})
+
+    def result(self, task):
+        row = self.status(task)
+        if row["state"] not in ("completed", "failed") or row["result_hash"] is None:
+            raise ValueError("no finalized result")
+        payload, digest = self.read_result(row["attempt"])
+        if digest != row["result_hash"] or (payload.get("task"), payload.get("attempt"), payload.get("generation")) != (task, row["attempt"], row["generation"]):
+            raise ValueError("result integrity failure")
+        return payload
+
+    def reconcile(self):
+        """Complete persisted results and restore ACKs without re-executing a command."""
+        rows = self.db.execute(
+            """SELECT t.id,t.generation,a.id AS attempt FROM tasks t
+               JOIN attempts a ON a.task=t.id AND a.generation=t.generation WHERE t.state='running'"""
+        ).fetchall()
+        for row in rows:
+            task, generation, attempt = row["id"], row["generation"], row["attempt"]
+            with self.attempt_lock(attempt) as acquired:
+                if not acquired:
+                    continue
+                # A finishing worker might have released its lock since the query.
+                state = self.status(task)
+                if state["state"] != "running" or state["generation"] != generation:
+                    continue
+                if (self.results / (attempt + ".json")).is_file():
+                    try:
+                        self.finalize(task, attempt, generation)
+                        continue
+                    except (ValueError, OSError):
+                        reason = "invalid_result"
+                else:
+                    reason = "worker_lost_without_result"
+                # Never auto-repeat a command: an external effect may have happened.
+                with self.transaction():
+                    self.db.execute("UPDATE attempts SET state='uncertain' WHERE id=? AND state='running'", (attempt,))
+                    self.db.execute("UPDATE tasks SET state='uncertain' WHERE id=? AND generation=? AND state='running'", (task, generation))
+                    self.event(task, generation, "uncertain", {"attempt": attempt, "reason": reason})
+        with self.transaction():
+            self.db.execute("UPDATE receipts SET acked=1 WHERE acked=0")
+
+    def retry(self, task, accept_risk):
+        if not accept_risk:
+            raise ValueError("retry requires explicit confirmation of possible repeated external effects")
+        # A terminal or uncertain task can be retried only by an explicit operator.
+        with self.transaction():
+            row = self.status(task)
+            if row["state"] not in ("failed", "uncertain"):
+                raise ValueError("not retryable")
+            if row["state"] == "uncertain" and row["launch_gate"] != 2:
+                # A lost worker with gate=2 never durably authorized its
+                # waiting wrapper. The pipe cannot have granted execution,
+                # regardless of whether an orphan zombie has been reaped.
+                # All other protocols/intents conservatively guard liveness.
+                if row["process_pid"] is None:
+                    # Only the new pipe protocol proves that a missing committed
+                    # PID cannot have authorized execution. Legacy unknown-PID
+                    # attempts require manual recovery outside this retry API.
+                    if row["launch_gate"] != 1:
+                        raise ValueError("legacy launch may be active without a receipt")
+                else:
+                    # Check the whole known process group, not just its leader.
+                    # PID reuse may reject a retry conservatively.
+                    for probe in (os.killpg, os.kill):
+                        try:
+                            probe(row["process_pid"], 0)
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            raise ValueError("external process or process group may still be alive")
+            generation, attempt = row["generation"] + 1, uuid.uuid4().hex
+            self.db.execute("UPDATE tasks SET generation=?,state='queued' WHERE id=?", (generation, task))
+            self.db.execute("INSERT INTO attempts VALUES(?,?,?,'queued',NULL,NULL,NULL,0)", (attempt, task, generation))
+            self.event(task, generation, "queued", {"attempt": attempt})
+        return self.status(task)
+
+    def events(self, consumer):
+        if not consumer:
+            raise ValueError("consumer required")
+        return [dict(row) for row in self.db.execute(
+            """SELECT e.* FROM events e LEFT JOIN receipts r ON r.event=e.id AND r.consumer=?
+               WHERE r.acked IS NULL OR r.acked=0 ORDER BY e.rowid""", (consumer,)
+        )]
+
+    def consume(self, event, consumer):
+        if not consumer:
+            raise ValueError("consumer required")
+        with self.transaction():
+            if not self.db.execute("SELECT 1 FROM events WHERE id=?", (event,)).fetchone():
+                raise ValueError("unknown event")
+            self.db.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,0)", (event, consumer, uuid.uuid4().hex))
+            receipt = self.db.execute("SELECT receipt FROM receipts WHERE event=? AND consumer=?", (event, consumer)).fetchone()[0]
+        return {"event": event, "consumer": consumer, "receipt": receipt}
+
+    def ack(self, event, consumer):
+        with self.transaction():
+            if not self.db.execute("UPDATE receipts SET acked=1 WHERE event=? AND consumer=?", (event, consumer)).rowcount:
+                raise ValueError("ACK requires a durable consumer receipt")
+
+
+def worker(data_dir, attempt):
+    with Runtime(data_dir) as runtime, runtime.attempt_lock(attempt) as acquired:
+        if not acquired:
+            return
+        row = runtime.begin(attempt, gated=True)
+        if row is None:
+            return
+        task, generation = row["id"], row["generation"]
+        payload = {"task": task, "attempt": attempt, "generation": generation}
+        try:
+            workspace = Path(row["workspace"])
+            if workspace.resolve(strict=True) != workspace or not workspace.is_dir():
+                raise ValueError("workspace changed")
+            env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+            result = run(
+                ProcessRequest(tuple(json.loads(row["argv"])), str(workspace), env, row["timeout"]),
+                on_spawn=lambda pid: runtime.process_started(task, attempt, generation, pid),
+                on_grant=lambda pid: runtime.authorize_launch(task, attempt, generation, pid),
+            )
+            payload.update(state="completed" if result.returncode == 0 else "failed",
+                           returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            payload.update(state="failed", returncode=None, stdout="", stderr="", error=type(exc).__name__)
+        runtime.persist_result(attempt, payload)
+        runtime.finalize(task, attempt, generation)
+
+
+def supervise(data_dir, watch=False):
+    """Run independently owned workers. Supervisor loss cannot terminate or duplicate them."""
+    children = {}
+    launched = 0
+    # Worker receives no ambient provider secrets and does not inherit caller streams.
+    env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+    package_root = Path(__file__).resolve().parents[1]
+    while True:
+        for attempt, proc in list(children.items()):
+            if proc.poll() is not None:
+                children.pop(attempt)
+        with Runtime(data_dir) as runtime:
+            runtime.reconcile()
+            for row in runtime.claim():
+                attempt = row["attempt"]
+                if attempt in children:
+                    continue
+                children[attempt] = subprocess.Popen(
+                    [sys.executable, "-m", "agentos", "--data-dir", str(runtime.root), "_runtime-worker", attempt],
+                    cwd=package_root, env=env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                launched += 1
+        if not watch:
+            for proc in children.values():
+                proc.wait()
+            # Recover a result if a worker died before finalization.
+            with Runtime(data_dir) as runtime:
+                runtime.reconcile()
+            return {"workers_launched": launched}
+        time.sleep(.25)

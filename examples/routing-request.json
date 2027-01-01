@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "capabilities": [
+    "text"
+  ],
+  "input_tokens": 1000,
+  "output_tokens": 500,
+  "budget_microusd": 100,
+  "deadline_ms": 5000,
+  "max_attempts": 2,
+  "objective": "economy",
+  "request_id": "sample-run:1"
+}

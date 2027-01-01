@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "offers": [
+    {
+      "provider": "local-example",
+      "model": "fast",
+      "effort": "standard",
+      "effort_rank": 1,
+      "quality": 1,
+      "capabilities": [
+        "text"
+      ],
+      "context_window": 8192,
+      "max_output_tokens": 1024,
+      "input_price_microusd_per_million": 1000,
+      "output_price_microusd_per_million": 2000,
+      "latency_ms": 250
+    },
+    {
+      "provider": "other-example",
+      "model": "review",
+      "effort": "deep",
+      "effort_rank": 3,
+      "quality": 3,
+      "capabilities": [
+        "text",
+        "review"
+      ],
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "input_price_microusd_per_million": 10000,
+      "output_price_microusd_per_million": 20000,
+      "latency_ms": 1200
+    }
+  ]
+}
