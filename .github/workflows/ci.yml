@@ -10,5 +10,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests
-      - run: python3 scripts/scan.py --marker SYNTHETIC_PRIVATE_CANARY agentos tests README.md
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - run: |
+          set -eu
+          export PAOS_OUTPUT="$(mktemp -d)"
+          trap 'rm -rf -- "$PAOS_OUTPUT"' EXIT
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 -m unittest discover -s tests
+          python3 scripts/scan.py --marker SYNTHETIC_PRIVATE_CANARY agentos tests README.md
+          python3 scripts/build.py
+          python3 scripts/scan.py --marker "$(python3 -c 'import secrets; print(secrets.token_hex(32))')" "$PAOS_OUTPUT"

@@ -5,7 +5,7 @@ from agentos.adapters import ProcessRequest, run, codex
 class LedgerTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=os.environ.get('PAOS_OUTPUT')); self.addCleanup(self.tmp.cleanup)
-        self.store=Store(pathlib.Path(self.tmp.name)/'db'); self.store.project('demo',self.tmp.name)
+        self.store=Store(pathlib.Path(self.tmp.name)/'db'); self.addCleanup(self.store.close); self.store.project('demo',self.tmp.name)
     def test_lifecycle_and_fencing(self):
         s=self.store; r=s.dispatch('demo','abc','task','key'); self.assertEqual(r,s.dispatch('demo','abc','task','key'))
         with self.assertRaises(ValueError): s.dispatch('demo','other','task','key')

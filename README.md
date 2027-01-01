@@ -6,7 +6,16 @@ Version 0.1.0rc1 (preview tag v0.1.0-preview.1) is a local task ledger preview f
 
 Set `XDG_DATA_HOME` to an isolated directory. Run `python -m agentos project demo /tmp/demo`, then `python -m agentos dispatch demo revision-1 "example task" --key example-1`. The returned run and current attempt IDs are required for `checkpoint`, `complete`, `stop`, and `approval`. Use `events`, `ack EVENT`, `retry RUN`, and `reconcile` for the durable outbox. `python -m agentos --help` lists commands.
 
-Run `python -m unittest discover -s tests` and `PAOS_OUTPUT=/tmp/agentos-output python scripts/build.py`. Install the wheel with `pip install --no-index --no-deps <wheel>` into an isolated environment. No provider is contacted by these commands.
+Run tests and build with Python 3.14 (the SQLite leak canary requires Python 3.13 or later):
+
+```sh
+export PAOS_OUTPUT="$(mktemp -d)"
+export PYTHONDONTWRITEBYTECODE=1
+python3 -m unittest discover -s tests
+python3 scripts/build.py
+```
+
+Install the wheel from `$PAOS_OUTPUT` with `pip install --no-index --no-deps <wheel>` into an isolated environment. No provider is contacted by these commands. The single `.github/workflows/ci.yml` is shared by GitHub and GitVerse (https://gitverse.ru/docs/cicd/docs/workflow/); it uses a disposable output directory outside the checkout.
 
 ## Boundaries
 

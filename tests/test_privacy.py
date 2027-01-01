@@ -90,10 +90,10 @@ class ErrorAndWorkflowTest(unittest.TestCase):
 
     def test_workflow_defaults(self):
         root=pathlib.Path(__file__).resolve().parents[1]
-        for host in ('.github','.gitverse'):
-            content=(root/host/'workflows/ci.yml').read_text()
-            for item in ('actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5','contents: read','persist-credentials: false','timeout-minutes: 10'):
-                self.assertIn(item,content)
+        self.assertFalse((root/'.gitverse'/'workflows'/'ci.yml').exists())
+        content=(root/'.github'/'workflows'/'ci.yml').read_text()
+        for item in ('actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5','actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1','contents: read','persist-credentials: false','timeout-minutes: 10',"python-version: '3.14'",'PAOS_OUTPUT','mktemp -d','PYTHONDONTWRITEBYTECODE=1'):
+            self.assertIn(item,content)
 
 class ConnectionOwnershipTest(unittest.TestCase):
     def test_lifecycle_and_constructor_failure(self):
