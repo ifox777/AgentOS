@@ -1,10 +1,12 @@
 """Local first-use and durable route selection for explicit subprocesses."""
 import json
+import os
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 from .routing import Catalog, Request, plan, next_route, _read_json
-from .runtime import Runtime
+from .runtime import Runtime, private_open, check_private
+from .authority import authorize, bind_work
 
 
 def canonical(value):
@@ -16,11 +18,20 @@ class Coordinator:
         # Runtime owns validation of the state directory and its permissions.
         self.runtime = Runtime(data_dir)
         path = self.runtime.root / 'coordinator.sqlite3'
-        if path.is_symlink():
+        try:
+            fd = private_open(path, os.O_CREAT | os.O_RDWR)
+            try:
+                for suffix in ('-wal','-shm','-journal'):
+                    try:
+                        check_private(Path(str(path)+suffix).lstat(), single_link=True)
+                    except FileNotFoundError:
+                        pass
+                self.db = sqlite3.connect(str(path))
+            finally:
+                os.close(fd)
+        except BaseException:
             self.runtime.db.close()
-            raise ValueError('unsafe database')
-        self.db = sqlite3.connect(str(path))
-        path.chmod(0o600)
+            raise
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS identities(kind TEXT NOT NULL, name TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(kind,name,parent));
         CREATE TABLE IF NOT EXISTS routed(project TEXT NOT NULL, key TEXT NOT NULL, catalog TEXT NOT NULL, request TEXT NOT NULL,
@@ -47,6 +58,7 @@ class Coordinator:
             raise ValueError('argv required')
         if not self.db.execute("SELECT 1 FROM identities WHERE kind='role' AND name=? AND parent=?", (role,team)).fetchone():
             raise ValueError('unknown team role')
+        grant_id = authorize(self.runtime.root, project, team, role)
         catalog_raw, request_raw = _read_json(catalog_path), _read_json(request_path)
         catalog_text = Path(catalog_path).read_text(encoding='utf-8')
         request_text = Path(request_path).read_text(encoding='utf-8')
@@ -68,6 +80,7 @@ class Coordinator:
             if row is None:
                 self.db.execute('INSERT INTO routed(project,key,catalog,request,plan,selection,argv,workspace,timeout,team,role) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (project,key,*values))
         result = self.runtime.submit(project,workspace,key,resolved,timeout)
+        bind_work(self.runtime.root, result['id'], project, team, role, grant_id)
         with self.db:
             self.db.execute('UPDATE routed SET task=? WHERE project=? AND key=?', (result['id'],project,key))
         return {'task': result, 'selected_route': selection, 'plan_digest': route_plan.digest}

@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "build"
+backend-path = ["scripts"]
+
+[project]
+name = "agentos-local"
+version = "0.2.0.dev1"
+description = "Local task ledger"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "ifox777"}]
+
+[project.scripts]
+agentos = "agentos.cli:main"

@@ -26,6 +26,9 @@ def runtime_command(args, command_argv):
         if args.command == "submit":
             if command_argv is None:
                 raise ValueError("use -- before explicit argv")
+            from .authority import is_protected
+            if is_protected(runtime.root):
+                raise PermissionError("protected profile requires route-submit")
             return runtime.submit(args.project, args.workspace, args.key, command_argv, args.timeout)
         if args.command == "task-status":
             return runtime.status(args.task)
@@ -51,6 +54,13 @@ def main(argv=None):
     p.add_argument('--version', action='version', version=__version__)
     p.add_argument('--data-dir', default=os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share'))+'/agentos')
     s=p.add_subparsers(dest='command',required=True)
+    s.add_parser('authority-protect')
+    for name in ('authority-grant','authority-revoke'):
+        a=s.add_parser(name); a.add_argument('--project',required=True); a.add_argument('--team',required=True); a.add_argument('--role',required=True)
+    a=s.add_parser('service-configure'); a.add_argument('--session', required=True); a.add_argument('--approve-local-binding', action='store_true'); a.add_argument('adapter', nargs=argparse.REMAINDER)
+    for name in ('service-start','service-status','service-stop','service-resume','_service-run'):
+        s.add_parser(name)
+    a=s.add_parser('service-resolve'); a.add_argument('event'); a.add_argument('--outcome', choices=('succeeded','retry'), required=True)
     s.add_parser('init')
     a=s.add_parser('user-add'); a.add_argument('name')
     a=s.add_parser('team-add'); a.add_argument('name'); a.add_argument('--owner',required=True)
@@ -96,7 +106,27 @@ def main(argv=None):
         args=p.parse_args(raw)
     store=None
     try:
-        if args.command in ('init','user-add','team-add','role-add','route-show','route-submit'):
+        if args.command.startswith('authority-'):
+            from . import authority
+            if args.command == 'authority-protect':
+                authority.protect(args.data_dir)
+            elif args.command == 'authority-grant':
+                authority.grant(args.data_dir, args.project, args.team, args.role)
+            else:
+                authority.revoke(args.data_dir, args.project, args.team, args.role)
+            result={'ok': True}
+        elif args.command.startswith('service-') or args.command == '_service-run':
+            from . import service
+            if args.command == 'service-configure':
+                adapter = args.adapter[1:] if args.adapter and args.adapter[0] == '--' else args.adapter
+                result = service.configure(args.data_dir, args.session, adapter, args.approve_local_binding)
+            elif args.command == 'service-start': result = service.start(args.data_dir)
+            elif args.command == 'service-status': result = service.status(args.data_dir)
+            elif args.command == 'service-stop': result = {'signalled': service.notify(args.data_dir, b's')}
+            elif args.command == 'service-resume': result = {'signalled': service.notify(args.data_dir)}
+            elif args.command == 'service-resolve': result = service.resolve(args.data_dir, args.event, args.outcome)
+            else: service.serve(args.data_dir); result = {'ok': True}
+        elif args.command in ('init','user-add','team-add','role-add','route-show','route-submit'):
             from .coordinator import Coordinator
             coordinator=Coordinator(args.data_dir)
             try:

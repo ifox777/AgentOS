@@ -16,3 +16,5 @@ Initial local ledger and CLI preview, offline packaging, privacy checks and expl
 - Add an optional operator-consented Codex CLI demo with two new synthetic sessions, durable receipt/ACK, and explicit resume of the newly created leader. Offline fixture tests do not contact a provider.
 
 - Record durable launch authorization separately from the process receipt, so an ungranted orphan wrapper can be safely retried by explicit operator action even on non-reaping Linux container PID 1; retain conservative liveness checks after authorization.
+
+- Integrate opt-in local role grants, guarded launch authorization, terminal-event delivery service with durable receipt and success-before-ACK recovery, and a dependency-free PEP 517 build backend. Include equivalent English and Russian onboarding.
