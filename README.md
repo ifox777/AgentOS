@@ -20,6 +20,8 @@ The version should be `0.2.0.dev1`. The PEP 517 backend uses the standard librar
 
 ## 2. First task — no model or account needed
 
+Continue in the same shell session as step 1: the commands below use the `scope` and `A` variables defined during installation.
+
 ```sh
 mkdir "$scope/workspace"
 task=$("$A" --data-dir "$scope/state" submit demo --workspace "$scope/workspace" \
@@ -64,6 +66,8 @@ Follow the [protected end-to-end quickstart](docs/service.md#protected-end-to-en
 ## Development evidence and roadmap
 
 The previous public development commit [312be767](https://github.com/ifox777/AgentOS/commit/312be7674cc627450810997923dd13384ebecfba) passed hosted CI on [GitHub run 53129407758](https://github.com/ifox777/AgentOS/actions/runs/53129407758) and [GitVerse run 5](https://gitverse.ru/ifox777/AgentOS/cicd/5). This refers to that exact predecessor, not an unverified new candidate. The earlier manually exercised local Codex proof at [00afc744](https://github.com/ifox777/AgentOS/commit/00afc744ea9aab70df44bcad1ed65c5fcaac3860) used CLI 0.180.0 with existing authentication: two distinct read-only synthetic sessions completed, the original leader explicitly resumed, and the delivery receipt stayed stable. The checked-in demo adds reproducibility; its automated tests use an offline fixture, not a provider.
+
+The integrated main commit [d54aa62](https://github.com/ifox777/AgentOS/commit/d54aa629ef1de10f90e5e711ac78e4ac2d0fe5f3) subsequently passed hosted CI on [GitHub run 53136204517](https://github.com/ifox777/AgentOS/actions/runs/53136204517) and [GitVerse run 9](https://gitverse.ru/ifox777/AgentOS/cicd/9). A separate manual test of that installed version used Codex CLI 0.180.0 to review public documentation in two newly created independent read-only sessions. An explicitly configured local adapter received the specialist completion event from the integrated service and resumed the same new leader session. The leader summarized the finding; the durable receipt remained stable, ACK was recorded, and restarting the service did not repeat delivery. There were no pending terminal events after the test. This verifies one local, explicitly bound Codex adapter, not automatic Desktop wake, autonomous delegation, or arbitrary provider switching.
 
 Run the suite and build locally:
 
