@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -50,6 +51,80 @@ def check_private(info, is_directory=False, single_link=False):
         raise ValueError("runtime path must be private, owned and of the expected type")
     if single_link and info.st_nlink != 1:
         raise ValueError("runtime file has unexpected hard links")
+
+
+def check_sqlite_sidecars(db_path):
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db_path) + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        check_private(info)
+        # SQLite's last connection may unlink a sidecar concurrently with
+        # lstat. A zero-link inode is a removed entry, not a hard-linked file.
+        # Revalidate the pathname once; a replacement must pass all checks.
+        if info.st_nlink == 0:
+            try:
+                info = sidecar.lstat()
+            except FileNotFoundError:
+                continue
+        check_private(info, single_link=True)
+
+
+_SQLITE_OPEN_LOCK = threading.Lock()
+
+
+def connect_private_sqlite(path, *, create=False, exclusive=False, **kwargs):
+    # Serialize only database creation/open within this process. No raw fd
+    # may remain open while another local connection begins using a new file.
+    with _SQLITE_OPEN_LOCK:
+        return _connect_private_sqlite(path, create=create, exclusive=exclusive, **kwargs)
+
+
+def _connect_private_sqlite(path, *, create=False, exclusive=False, **kwargs):
+    # Do not open/close a raw descriptor on an existing SQLite inode:
+    # POSIX close() can release SQLite's locks on every fd in this process.
+    # See https://sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_
+    path = Path(path).absolute()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except FileExistsError:
+            if exclusive:
+                raise
+            # Another process created the database; validate without opening.
+            info = path.lstat()
+        else:
+            try:
+                created = os.fstat(fd)
+                check_private(created, single_link=True)
+            finally:
+                # The file was newly created, before our SQLite connection.
+                os.close(fd)
+            info = path.lstat()
+            if (info.st_dev, info.st_ino) != (created.st_dev, created.st_ino):
+                raise ValueError("runtime database changed during creation")
+    else:
+        if exclusive:
+            raise FileExistsError("runtime database already exists")
+    check_private(info, single_link=True)
+    check_sqlite_sidecars(path)
+    # Never let SQLite create a replacement if the validated path disappears.
+    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, **kwargs)
+    try:
+        current = path.lstat()
+        check_private(current, single_link=True)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("runtime database changed during open")
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def directory(path):
@@ -103,52 +178,38 @@ class Runtime:
         self.results = directory(self.root / "results")
         self.locks = directory(self.root / "locks")
         db_path = self.root / "runtime.sqlite3"
-        fd = private_open(db_path, os.O_CREAT | os.O_RDWR)
+        self.db = connect_private_sqlite(db_path, create=True, timeout=10, isolation_level=None)
         try:
-            for suffix in ("-wal", "-shm", "-journal"):
-                sidecar = Path(str(db_path) + suffix)
-                try:
-                    check_private(sidecar.lstat(), single_link=True)
-                except FileNotFoundError:
-                    pass
-            self.db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
-            try:
-                current, actual = db_path.lstat(), os.fstat(fd)
-                check_private(current, single_link=True)
-                if (current.st_dev, current.st_ino) != (actual.st_dev, actual.st_ino):
-                    raise ValueError("runtime database changed during open")
-                self.db.row_factory = sqlite3.Row
-                self.db.execute("PRAGMA foreign_keys=ON")
-                # Full durability for a local disk, not a network filesystem.
-                self.db.execute("PRAGMA journal_mode=WAL")
-                self.db.execute("PRAGMA synchronous=FULL")
-                with self.transaction():
-                    version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 0:
-                        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-                            raise ValueError("unversioned nonempty runtime database")
-                        for statement in SCHEMA.split(";"):
-                            if statement.strip():
-                                self.db.execute(statement)
-                        self.db.execute("PRAGMA user_version=2")
-                    elif version == 1:
-                        names = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                        if names != {'projects', 'tasks', 'attempts', 'events', 'receipts'}:
-                            raise ValueError("incompatible runtime schema")
-                        # Old attempts have no proof of a launch gate. Keep
-                        # their unknown-PID state conservatively blocked.
-                        columns = [row[1] for row in self.db.execute("PRAGMA table_info(attempts)")]
-                        if columns != ["id", "task", "generation", "state", "worker_pid", "process_pid", "result_hash"]:
-                            raise ValueError("incompatible runtime schema")
-                        self.db.execute("ALTER TABLE attempts ADD COLUMN launch_gate INTEGER NOT NULL DEFAULT 0")
-                        self.db.execute("PRAGMA user_version=2")
-                    elif version != 2:
-                        raise ValueError("unsupported runtime schema")
-            except BaseException:
-                self.db.close()
-                raise
-        finally:
-            os.close(fd)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            # Full durability for a local disk, not a network filesystem.
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            with self.transaction():
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                        raise ValueError("unversioned nonempty runtime database")
+                    for statement in SCHEMA.split(";"):
+                        if statement.strip():
+                            self.db.execute(statement)
+                    self.db.execute("PRAGMA user_version=2")
+                elif version == 1:
+                    names = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if names != {'projects', 'tasks', 'attempts', 'events', 'receipts'}:
+                        raise ValueError("incompatible runtime schema")
+                    # Old attempts have no proof of a launch gate. Keep
+                    # their unknown-PID state conservatively blocked.
+                    columns = [row[1] for row in self.db.execute("PRAGMA table_info(attempts)")]
+                    if columns != ["id", "task", "generation", "state", "worker_pid", "process_pid", "result_hash"]:
+                        raise ValueError("incompatible runtime schema")
+                    self.db.execute("ALTER TABLE attempts ADD COLUMN launch_gate INTEGER NOT NULL DEFAULT 0")
+                    self.db.execute("PRAGMA user_version=2")
+                elif version != 2:
+                    raise ValueError("unsupported runtime schema")
+        except BaseException:
+            self.db.close()
+            raise
 
     def __enter__(self):
         return self
@@ -158,19 +219,35 @@ class Runtime:
 
     @contextlib.contextmanager
     def transaction(self):
+        self._event_pending = False
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
             self.db.commit()
+            # Best-effort notification follows commit; startup scans the durable outbox.
+            try:
+                if not self._event_pending:
+                    return
+                fd = os.open(self.root / "service.fifo", os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                        raise ValueError("unsafe notification FIFO")
+                    os.write(fd, b"w")
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError):
+                pass
         except BaseException:
             self.db.rollback()
             raise
 
     def event(self, task, generation, kind, payload):
-        self.db.execute(
+        inserted = self.db.execute(
             "INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",
             (uuid.uuid4().hex, task, generation, kind, canonical(payload)),
         )
+        self._event_pending = self._event_pending or inserted.rowcount == 1
 
     def submit(self, project, workspace, key, argv, timeout=30):
         workspace = Path(workspace).resolve(strict=True)
@@ -210,7 +287,19 @@ class Runtime:
         ).fetchone()
         if row is None:
             raise ValueError("unknown task")
-        return dict(row)
+        result = dict(row)
+        if result["state"] == "claimed" and self.db.execute(
+            "SELECT 1 FROM events WHERE task=? AND generation=? AND kind='start_denied'",
+            (task, result["generation"]),
+        ).fetchone():
+            result["blocked_reason"] = "local_approval_required"
+        return result
+
+    def start_denied(self, task, attempt):
+        with self.transaction():
+            row = self.status(task)
+            if row["attempt"] == attempt and row["state"] == "claimed":
+                self.event(task, row["generation"], "start_denied", {"attempt": attempt, "reason": "local_approval_required"})
 
     def claim(self):
         """A claim is durable; duplicate worker launches are fenced by the attempt lock/CAS."""
@@ -275,7 +364,8 @@ class Runtime:
     def authorize_launch(self, task, attempt, generation, pid):
         # Gate values: 0 legacy; 1 prior receipt-only protocol; 2 grant not
         # authorized; 3 grant authorization committed (may have executed).
-        with self.transaction():
+        from .authority import bound_approval
+        with bound_approval(self.root, task, self.status(task)["project"]), self.transaction():
             row = self.db.execute(
                 """UPDATE attempts SET launch_gate=3 WHERE id=? AND task=? AND generation=? AND state='running'
                    AND launch_gate IN (2,3) AND process_pid=?
@@ -387,13 +477,14 @@ class Runtime:
                     self.db.execute("UPDATE tasks SET state='uncertain' WHERE id=? AND generation=? AND state='running'", (task, generation))
                     self.event(task, generation, "uncertain", {"attempt": attempt, "reason": reason})
         with self.transaction():
-            self.db.execute("UPDATE receipts SET acked=1 WHERE acked=0")
+            self.db.execute("UPDATE receipts SET acked=1 WHERE acked=0 AND consumer NOT LIKE 'service:%'")
 
     def retry(self, task, accept_risk):
         if not accept_risk:
             raise ValueError("retry requires explicit confirmation of possible repeated external effects")
         # A terminal or uncertain task can be retried only by an explicit operator.
-        with self.transaction():
+        from .authority import bound_approval
+        with bound_approval(self.root, task, self.status(task)["project"]), self.transaction():
             row = self.status(task)
             if row["state"] not in ("failed", "uncertain"):
                 raise ValueError("not retryable")
@@ -444,6 +535,11 @@ class Runtime:
 
     def ack(self, event, consumer):
         with self.transaction():
+            if consumer.lower().startswith("service:"):
+                if consumer != "service:leader" or not self.db.execute(
+                    "SELECT 1 FROM service_delivery WHERE event=? AND state='success'", (event,)
+                ).fetchone():
+                    raise ValueError("service ACK requires durable successful delivery")
             if not self.db.execute("UPDATE receipts SET acked=1 WHERE event=? AND consumer=?", (event, consumer)).rowcount:
                 raise ValueError("ACK requires a durable consumer receipt")
 
@@ -452,6 +548,15 @@ def worker(data_dir, attempt):
     with Runtime(data_dir) as runtime, runtime.attempt_lock(attempt) as acquired:
         if not acquired:
             return
+        from .authority import check_start
+        pending = runtime.db.execute("SELECT task FROM attempts WHERE id=?", (attempt,)).fetchone()
+        if pending is None:
+            raise ValueError("unknown attempt")
+        try:
+            check_start(data_dir, pending["task"], runtime)
+        except (OSError, ValueError, sqlite3.Error):
+            runtime.start_denied(pending["task"], attempt)
+            raise
         row = runtime.begin(attempt, gated=True)
         if row is None:
             return
@@ -479,6 +584,8 @@ def supervise(data_dir, watch=False):
     """Run independently owned workers. Supervisor loss cannot terminate or duplicate them."""
     children = {}
     launched = 0
+    denied = set()
+    from .authority import check_start
     # Worker receives no ambient provider secrets and does not inherit caller streams.
     env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
     package_root = Path(__file__).resolve().parents[1]
@@ -492,6 +599,12 @@ def supervise(data_dir, watch=False):
                 attempt = row["attempt"]
                 if attempt in children:
                     continue
+                try:
+                    check_start(data_dir, row["id"], runtime)
+                except (OSError, ValueError, sqlite3.Error):
+                    runtime.start_denied(row["id"], attempt)
+                    denied.add(row["id"])
+                    continue
                 children[attempt] = subprocess.Popen(
                     [sys.executable, "-m", "agentos", "--data-dir", str(runtime.root), "_runtime-worker", attempt],
                     cwd=package_root, env=env, stdin=subprocess.DEVNULL,
@@ -504,5 +617,5 @@ def supervise(data_dir, watch=False):
             # Recover a result if a worker died before finalization.
             with Runtime(data_dir) as runtime:
                 runtime.reconcile()
-            return {"workers_launched": launched}
+            return {"workers_launched": launched, "denied_tasks": sorted(denied)}
         time.sleep(.25)

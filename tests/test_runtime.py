@@ -483,3 +483,112 @@ worker(sys.argv[1],sys.argv[2])
             if child is not None:
                 try: os.killpg(child, signal.SIGKILL)
                 except ProcessLookupError: pass
+
+    def test_sqlite_sidecar_unlinked_stat_snapshot_is_not_hardlink(self):
+        from unittest.mock import patch
+        from agentos.runtime import Runtime
+        with Runtime(self.data):
+            pass
+        sidecar = self.data/"runtime.sqlite3-wal"
+        sidecar.touch(mode=0o600)
+        fd = os.open(sidecar, os.O_RDONLY)
+        try:
+            sidecar.unlink()
+            stale = os.fstat(fd)
+            self.assertEqual(stale.st_nlink, 0)
+            original = pathlib.Path.lstat
+            observed = []
+            def raced(path, *args, **kwargs):
+                if path == sidecar and not observed:
+                    observed.append(True)
+                    return stale
+                return original(path, *args, **kwargs)
+            with patch.object(pathlib.Path, "lstat", new=raced):
+                with Runtime(self.data) as runtime:
+                    self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(len(observed), 1)
+        finally:
+            os.close(fd)
+
+    def test_sqlite_sidecar_replacement_after_unlinked_snapshot_is_validated(self):
+        from unittest.mock import patch
+        from agentos.runtime import Runtime
+        with Runtime(self.data):
+            pass
+        sidecar = self.data/"runtime.sqlite3-wal"
+        outside = self.base/"outside.sqlite"
+        outside.write_bytes(b"untouched")
+        outside.chmod(0o600)
+        for link in ("symlink","hardlink"):
+            with self.subTest(link=link):
+                sidecar.touch(mode=0o600)
+                fd = os.open(sidecar, os.O_RDONLY)
+                try:
+                    sidecar.unlink()
+                    stale = os.fstat(fd)
+                    self.assertEqual(stale.st_nlink, 0)
+                    if link == "symlink":
+                        sidecar.symlink_to(outside)
+                    else:
+                        sidecar.hardlink_to(outside)
+                    original = pathlib.Path.lstat
+                    observed = []
+                    def raced(path, *args, **kwargs):
+                        if path == sidecar and not observed:
+                            observed.append(True)
+                            return stale
+                        return original(path, *args, **kwargs)
+                    with patch.object(pathlib.Path, "lstat", new=raced):
+                        with self.assertRaises((ValueError, OSError)):
+                            with Runtime(self.data):
+                                pass
+                    self.assertEqual(outside.read_bytes(), b"untouched")
+                finally:
+                    sidecar.unlink()
+                    os.close(fd)
+
+    def test_live_sqlite_connection_retains_lock_through_second_runtime(self):
+        # SQLite's POSIX shared database lock must remain held for the life
+        # of a WAL connection. Closing a raw FD on that inode in the same
+        # process can invalidate the locks used by SQLite's unix VFS.
+        probe = """import errno,fcntl,os,sys
+fd=os.open(sys.argv[1],os.O_RDWR)
+try:
+    try:
+        fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        print('acquired')
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES,errno.EAGAIN): raise
+        print('blocked')
+finally:
+    os.close(fd)
+"""
+        def lock_result(path):
+            result = subprocess.run([sys.executable,"-c",probe,str(path)],
+                                    capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return result.stdout.strip()
+        # Establish the expected behavior of the platform's SQLite VFS,
+        # rather than assuming every POSIX build uses the same lock style.
+        plain = self.base/"plain.sqlite"
+        connection = sqlite3.connect(plain)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("CREATE TABLE sample(v)")
+            connection.commit()
+            if lock_result(plain) != "blocked":
+                self.skipTest("SQLite VFS does not expose a POSIX database lock")
+        finally:
+            connection.close()
+        from agentos.runtime import Runtime
+        db = self.data/"runtime.sqlite3"
+        with Runtime(self.data) as observer:
+            self.assertEqual(lock_result(db),"blocked")
+            with Runtime(self.data) as peer:
+                self.assertEqual(lock_result(db),"blocked")
+            self.assertEqual(lock_result(db),"blocked")
+            task = self.submit("print('visible')")
+            self.assertEqual(observer.status(task["id"])["state"],"queued")
+            self.call("supervise","--once")
+            self.assertEqual(observer.result(task["id"])["stdout"].strip(),"visible")
+            self.assertEqual(lock_result(db),"blocked")
