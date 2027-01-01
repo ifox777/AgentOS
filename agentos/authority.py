@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from .runtime import Runtime, private_open, check_private
+from .runtime import Runtime, private_open, check_private, connect_private_sqlite
 
 MARKER = 'authority.protected'
 DB = 'authority.sqlite3'
@@ -36,9 +36,7 @@ def _profile(data_dir):
     else:
         os.close(fd)
     path = root / DB
-    fd = private_open(path, os.O_RDWR)
-    os.close(fd)
-    db = sqlite3.connect(path, timeout=10)
+    db = connect_private_sqlite(path, timeout=10)
     db.execute('PRAGMA foreign_keys=ON')
     return db
 
@@ -52,9 +50,7 @@ def protect(data_dir):
             db.close()
             return
         path = root / DB
-        fd = private_open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-        os.close(fd)
-        db = sqlite3.connect(path)
+        db = connect_private_sqlite(path, create=True, exclusive=True)
         try:
             with db:
                 db.executescript('''

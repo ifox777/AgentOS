@@ -1,11 +1,10 @@
 """Local first-use and durable route selection for explicit subprocesses."""
 import json
-import os
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 from .routing import Catalog, Request, plan, next_route, _read_json
-from .runtime import Runtime, private_open, check_sqlite_sidecars
+from .runtime import Runtime, connect_private_sqlite
 from .authority import authorize, bind_work
 
 
@@ -19,12 +18,7 @@ class Coordinator:
         self.runtime = Runtime(data_dir)
         path = self.runtime.root / 'coordinator.sqlite3'
         try:
-            fd = private_open(path, os.O_CREAT | os.O_RDWR)
-            try:
-                check_sqlite_sidecars(path)
-                self.db = sqlite3.connect(str(path))
-            finally:
-                os.close(fd)
+            self.db = connect_private_sqlite(path, create=True)
         except BaseException:
             self.runtime.db.close()
             raise

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -71,6 +72,61 @@ def check_sqlite_sidecars(db_path):
         check_private(info, single_link=True)
 
 
+_SQLITE_OPEN_LOCK = threading.Lock()
+
+
+def connect_private_sqlite(path, *, create=False, exclusive=False, **kwargs):
+    # Serialize only database creation/open within this process. No raw fd
+    # may remain open while another local connection begins using a new file.
+    with _SQLITE_OPEN_LOCK:
+        return _connect_private_sqlite(path, create=create, exclusive=exclusive, **kwargs)
+
+
+def _connect_private_sqlite(path, *, create=False, exclusive=False, **kwargs):
+    # Do not open/close a raw descriptor on an existing SQLite inode:
+    # POSIX close() can release SQLite's locks on every fd in this process.
+    # See https://sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_
+    path = Path(path).absolute()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except FileExistsError:
+            if exclusive:
+                raise
+            # Another process created the database; validate without opening.
+            info = path.lstat()
+        else:
+            try:
+                created = os.fstat(fd)
+                check_private(created, single_link=True)
+            finally:
+                # The file was newly created, before our SQLite connection.
+                os.close(fd)
+            info = path.lstat()
+            if (info.st_dev, info.st_ino) != (created.st_dev, created.st_ino):
+                raise ValueError("runtime database changed during creation")
+    else:
+        if exclusive:
+            raise FileExistsError("runtime database already exists")
+    check_private(info, single_link=True)
+    check_sqlite_sidecars(path)
+    # Never let SQLite create a replacement if the validated path disappears.
+    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, **kwargs)
+    try:
+        current = path.lstat()
+        check_private(current, single_link=True)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("runtime database changed during open")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
 def directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     check_private(path.lstat(), is_directory=True)
@@ -122,47 +178,38 @@ class Runtime:
         self.results = directory(self.root / "results")
         self.locks = directory(self.root / "locks")
         db_path = self.root / "runtime.sqlite3"
-        fd = private_open(db_path, os.O_CREAT | os.O_RDWR)
+        self.db = connect_private_sqlite(db_path, create=True, timeout=10, isolation_level=None)
         try:
-            check_sqlite_sidecars(db_path)
-            self.db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
-            try:
-                current, actual = db_path.lstat(), os.fstat(fd)
-                check_private(current, single_link=True)
-                if (current.st_dev, current.st_ino) != (actual.st_dev, actual.st_ino):
-                    raise ValueError("runtime database changed during open")
-                self.db.row_factory = sqlite3.Row
-                self.db.execute("PRAGMA foreign_keys=ON")
-                # Full durability for a local disk, not a network filesystem.
-                self.db.execute("PRAGMA journal_mode=WAL")
-                self.db.execute("PRAGMA synchronous=FULL")
-                with self.transaction():
-                    version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 0:
-                        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-                            raise ValueError("unversioned nonempty runtime database")
-                        for statement in SCHEMA.split(";"):
-                            if statement.strip():
-                                self.db.execute(statement)
-                        self.db.execute("PRAGMA user_version=2")
-                    elif version == 1:
-                        names = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                        if names != {'projects', 'tasks', 'attempts', 'events', 'receipts'}:
-                            raise ValueError("incompatible runtime schema")
-                        # Old attempts have no proof of a launch gate. Keep
-                        # their unknown-PID state conservatively blocked.
-                        columns = [row[1] for row in self.db.execute("PRAGMA table_info(attempts)")]
-                        if columns != ["id", "task", "generation", "state", "worker_pid", "process_pid", "result_hash"]:
-                            raise ValueError("incompatible runtime schema")
-                        self.db.execute("ALTER TABLE attempts ADD COLUMN launch_gate INTEGER NOT NULL DEFAULT 0")
-                        self.db.execute("PRAGMA user_version=2")
-                    elif version != 2:
-                        raise ValueError("unsupported runtime schema")
-            except BaseException:
-                self.db.close()
-                raise
-        finally:
-            os.close(fd)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            # Full durability for a local disk, not a network filesystem.
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            with self.transaction():
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                        raise ValueError("unversioned nonempty runtime database")
+                    for statement in SCHEMA.split(";"):
+                        if statement.strip():
+                            self.db.execute(statement)
+                    self.db.execute("PRAGMA user_version=2")
+                elif version == 1:
+                    names = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if names != {'projects', 'tasks', 'attempts', 'events', 'receipts'}:
+                        raise ValueError("incompatible runtime schema")
+                    # Old attempts have no proof of a launch gate. Keep
+                    # their unknown-PID state conservatively blocked.
+                    columns = [row[1] for row in self.db.execute("PRAGMA table_info(attempts)")]
+                    if columns != ["id", "task", "generation", "state", "worker_pid", "process_pid", "result_hash"]:
+                        raise ValueError("incompatible runtime schema")
+                    self.db.execute("ALTER TABLE attempts ADD COLUMN launch_gate INTEGER NOT NULL DEFAULT 0")
+                    self.db.execute("PRAGMA user_version=2")
+                elif version != 2:
+                    raise ValueError("unsupported runtime schema")
+        except BaseException:
+            self.db.close()
+            raise
 
     def __enter__(self):
         return self

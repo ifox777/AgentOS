@@ -546,3 +546,49 @@ worker(sys.argv[1],sys.argv[2])
                 finally:
                     sidecar.unlink()
                     os.close(fd)
+
+    def test_live_sqlite_connection_retains_lock_through_second_runtime(self):
+        # SQLite's POSIX shared database lock must remain held for the life
+        # of a WAL connection. Closing a raw FD on that inode in the same
+        # process can invalidate the locks used by SQLite's unix VFS.
+        probe = """import errno,fcntl,os,sys
+fd=os.open(sys.argv[1],os.O_RDWR)
+try:
+    try:
+        fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        print('acquired')
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES,errno.EAGAIN): raise
+        print('blocked')
+finally:
+    os.close(fd)
+"""
+        def lock_result(path):
+            result = subprocess.run([sys.executable,"-c",probe,str(path)],
+                                    capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return result.stdout.strip()
+        # Establish the expected behavior of the platform's SQLite VFS,
+        # rather than assuming every POSIX build uses the same lock style.
+        plain = self.base/"plain.sqlite"
+        connection = sqlite3.connect(plain)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("CREATE TABLE sample(v)")
+            connection.commit()
+            if lock_result(plain) != "blocked":
+                self.skipTest("SQLite VFS does not expose a POSIX database lock")
+        finally:
+            connection.close()
+        from agentos.runtime import Runtime
+        db = self.data/"runtime.sqlite3"
+        with Runtime(self.data) as observer:
+            self.assertEqual(lock_result(db),"blocked")
+            with Runtime(self.data) as peer:
+                self.assertEqual(lock_result(db),"blocked")
+            self.assertEqual(lock_result(db),"blocked")
+            task = self.submit("print('visible')")
+            self.assertEqual(observer.status(task["id"])["state"],"queued")
+            self.call("supervise","--once")
+            self.assertEqual(observer.result(task["id"])["stdout"].strip(),"visible")
+            self.assertEqual(lock_result(db),"blocked")
