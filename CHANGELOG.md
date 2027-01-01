@@ -12,3 +12,5 @@ Initial local ledger and CLI preview, offline packaging, privacy checks and expl
 
 - Added a POSIX local supervisor and worker runtime with persisted launch receipts, result recovery, generation fencing and per-consumer ACK reconciliation; preview ledger commands remain unchanged.
 - Gate execution on a committed process receipt; close the launch gap on parent death and reject linked or insecure runtime files.
+
+- Add an optional operator-consented Codex CLI demo with two new synthetic sessions, durable receipt/ACK, and explicit resume of the newly created leader. Offline fixture tests do not contact a provider.

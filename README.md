@@ -21,10 +21,26 @@ agentos --data-dir "$scope/state" runtime-consume EVENT_ID --consumer operator
 agentos --data-dir "$scope/state" runtime-ack EVENT_ID --consumer operator
 ```
 
-Route submission stores the input catalog and request values, deterministic plan and selected route before creating a runtime attempt. Exact arguments `{provider}`, `{model}` and `{effort}` are replaced by the selected labels. Reusing the same project and key with different inputs fails. Runtime results and event receipts are stored separately. Routing is an offline first-choice decision; automatic provider retry, authenticated receipts and model execution are not implemented. See [model routing](docs/model-routing.md) for policy and assumptions.
+Route submission stores the input catalog and request values, deterministic plan and selected route before creating a runtime attempt. Exact arguments `{provider}`, `{model}` and `{effort}` are replaced by the selected labels. Reusing the same project and key with different inputs fails. Runtime results and event receipts are stored separately. Routing is an offline first-choice decision; the router does not itself call providers or grant authenticated receipts. An explicitly supplied executable can invoke a provider, as demonstrated below. Automatic provider retry is not implemented. See [model routing](docs/model-routing.md) for policy and assumptions.
 
 
 Version 0.2.0.dev1 is a local task ledger preview for explicit orchestration through a trusted local CLI. Python 3.9 or later; standard library only. This candidate is not yet a production release.
+
+## Optional live Codex session demonstration
+
+Install the wheel into the Python environment used below. The example runs only with explicit operator consent: it starts two new synthetic Codex sessions, records a specialist completion and its durable consumer receipt, then resumes **only the new leader session from this run**. It uses the official local CLI's existing authentication, not an API key copied by AgentOS. Three successful model turns may consume the applicable account quota. No real provider is contacted by the automated test suite.
+
+```sh
+# Refuses real execution unless --use-existing-auth is present.
+python examples/codex-live-demo.py --codex "$(command -v codex)" --use-existing-auth
+# If the Codex entrypoint requires Node, supply both trusted absolute paths:
+python examples/codex-live-demo.py --codex /absolute/path/to/codex.js \
+  --node "$(command -v node)" --use-existing-auth
+```
+
+The example creates disposable, nonoverlapping leader and specialist workspaces and its own AgentOS state. Initial Codex calls use read-only sandbox, ignore user configuration, disable reading memories and request JSON events at low effort. The resume inherits the leader's original read-only context. The deterministic demo sends synthetic markers only, validates the actual JSON responses, checks distinct session IDs and stable receipt replay, ACKs the specialist event exactly once, and checks that the resumed ID matches the original leader ID. A failure stops without a blanket retry. Local state is removed on success and retained for inspection if the demo fails; Codex itself may retain new session history according to its normal settings. Do not select an untrusted executable. No user files are supplied; read-only sandbox is not a guarantee of filesystem read isolation. The demo rejects model tool/item activity outside the synthetic exchange.
+
+A successful run prints the three session IDs, completed task count, receipt replay and ACK checks. These are execution test identifiers, not authenticated user identities. A manual test of AgentOS 0.2.0.dev1 with Codex CLI 0.180.0 and existing CLI authentication completed two distinct read-only synthetic sessions and explicitly resumed the original leader session successfully. The automated test for this example uses a small offline CLI fixture, not a second live provider test. This is explicit, script-driven coordination; autonomous assignment, automatic Desktop wake, automatic provider crash-resume, other providers and their authentication are not demonstrated.
 
 ## Quickstart
 
@@ -75,7 +91,7 @@ This is a local execution vertical slice, not yet the full AgentOS orchestration
 
 Each project has a unique canonical workspace path. This ledger records assignments but does not create or enforce worktrees, start agents, kill processes, or enforce operating-system isolation. A retry fences writes to the ledger; it cannot stop an already running external process. Dispatch does not launch a process. Event ACK is explicit; reconciliation restores missing initial dispatch events only. An ACK is not proof of execution or human approval. A blocked run can be retried only by an explicit operator action, which is not an approval record. No global worker cap is applied.
 
-The subprocess adapter requires explicit argv, cwd and environment. Codex requires an absolute binary and explicit trust; hooks are not supported. The adapter retains at most one MiB per output stream, raises `subprocess.TimeoutExpired` at the deadline, kills its isolated process group and reaps its direct child. Descendants that create a new session can escape that group. Abrupt parent death can leave descendants running; there is no automatic crash recovery. External provider functionality and hook integration are unverified. Diagnostics reports this rather than claiming success. Do not provide credentials to the adapter unless separately authorized.
+The subprocess adapter requires explicit argv, cwd and environment. Codex requires an absolute binary and explicit trust; hooks are not supported. The adapter retains at most one MiB per output stream, raises `subprocess.TimeoutExpired` at the deadline, kills its isolated process group and reaps its direct child. Descendants that create a new session can escape that group. Abrupt parent death can leave descendants running; there is no automatic crash recovery. The legacy adapter is not a complete provider integration; see the separately demonstrated explicit CLI path above. Hook integration is unverified. Diagnostics reports this rather than claiming success. Do not provide credentials to the adapter unless separately authorized.
 
 ## Configuration and data
 
@@ -87,7 +103,7 @@ The ledger is not a sandbox and assumes a trusted local user and filesystem. It 
 
 ## Release status
 
-This development branch has a real local execution path; the preview ledger limitations above still apply to legacy commands. External provider sessions and hosted runtime behavior are not verified. The owner granted MIT distribution rights; separate publication approval is required. Hosted CI remains untested.
+This development branch has a real local execution path; the preview ledger limitations above still apply to legacy commands. Explicit local Codex sessions and resume were demonstrated with existing CLI authentication; automatic provider recovery and hosted runtime behavior are not verified. The owner granted MIT distribution rights; separate publication approval is required. Hosted CI remains untested.
 
 Library callers own each `Store` connection: use `with Store(path) as store:` or call `store.close()` when finished. Closing twice is safe.
 
