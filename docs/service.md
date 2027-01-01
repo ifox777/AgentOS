@@ -21,6 +21,48 @@ agentos --data-dir /private/path/agentos service-resume
 agentos --data-dir /private/path/agentos service-stop
 ```
 
+## Existing team inbox binding
+
+The same FIFO service can explicitly bind a LocalControl session instead of
+the Runtime terminal stream. The operator chooses an existing session and
+a trusted, **receipt-idempotent** local adapter:
+
+```sh
+agentos --data-dir STATE service-configure --session LEADER_SESSION --team-inbox --approve-local-binding -- /absolute/path/to/adapter '{session}' '{seq}' '{receipt}'
+agentos --data-dir STATE service-start
+```
+
+The adapter receives only a session ID, sequence and stable receipt, not
+executable message text. Read the corresponding event in
+`agentos-team --data-dir STATE inbox LEADER_SESSION`. The receiver must
+persist/deduplicate its logical effect using the supplied receipt first,
+then explicitly acknowledge it:
+
+```sh
+agentos-team --data-dir STATE ack LEADER_SESSION SEQUENCE RECEIPT
+```
+
+Exit zero alone is not an ACK. Failure, timeout, or missing ACK leaves the
+same event pending; subsequent events wait behind it. The next post-commit
+FIFO notification, explicit `service-resume`, or service startup retries
+the same receipt, not a new message. No polling loop or second journal is
+introduced. A crash after a receiver effect but before ACK can invoke the
+receiver again, so exactly-once logical processing depends on its durable
+deduplication contract. Never configure a receiver that performs irreversible
+effects on each invocation.
+
+A participant's accepted `record-result` atomically writes a
+`participant_result` inbox event addressed to its existing direct manager,
+with the source event, sender, exact work generation/attempt, runtime event
+and result hash; no copied result body or new session. Ordinary explicitly
+addressed messages share the same inbox. The receiver can verify the exact
+version before interpreting a historical result. No automatic replay of
+old records occurs unless an identical result association is re-submitted.
+A single service binding selects **either** Runtime terminal delivery or
+one LocalControl inbox. Stop the service before changing a team binding. Reconfiguration is explicit; it does not process
+other sessions, start a model, or grant roles. Existing session authority
+still applies.
+
 ## Protected end-to-end quickstart
 
 Use the Python environment from [installation](installation.md) and its installed CLI. From the source checkout, set the executable paths, choose the example routing inputs and create fresh state. The adapter below reads the actual completed result, verifies the event generation, and writes a local synthetic delivery record. It does not invoke a provider.

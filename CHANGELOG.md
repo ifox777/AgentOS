@@ -22,3 +22,5 @@ Initial local ledger and CLI preview, offline packaging, privacy checks and expl
 - Add local participant sessions, explicit trusted worktree slots, direct message receipts, checkpoint/result associations, and an installed local-team command surface with an offline two-process demonstration.
 
 - Add idempotent local task cancellation requests, worker-confirmed child exit receipts, preservation of persisted normal completion, and terminal cancellation delivery through the existing durable receipt service.
+
+- Route accepted participant results to the existing manager inbox and add opt-in FIFO-driven team inbox delivery using stable LocalControl receipts, explicit receiver ACK and restart replay.

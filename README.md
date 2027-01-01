@@ -54,6 +54,7 @@ Follow the [protected end-to-end quickstart](docs/service.md#protected-end-to-en
 - [Local role grants and authorization](docs/identity.md): the ordinary supervisor/worker checks the active bound grant before execution, and the gate rechecks it before durably authorizing launch. Revocation blocks new authorization, not effects already authorized.
 - [Model routing](docs/model-routing.md): stores the catalog, request, first-choice plan and result. Selection is local/offline; the chosen trusted executable can call a provider.
 - [Local event service](docs/service.md): the private FIFO is a best-effort wake signal, not the outbox. The service records its receipt before adapter invocation, success before ACK, and reconciles successful delivery after restart without repeating it. Unknown adapter effects require explicit resolution.
+- [Team inbox mode](docs/service.md): explicitly bind an existing local session to a receipt-idempotent receiver. Accepted participant results and direct messages wake the same FIFO service; an unavailable receiver leaves the stable receipt unacknowledged for restart or explicit resume.
 
 ## 5. Local team: separate worktrees
 

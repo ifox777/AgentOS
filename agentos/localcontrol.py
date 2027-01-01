@@ -210,6 +210,15 @@ class LocalControl:
             "SELECT * FROM lc_events WHERE session=? AND seq>? ORDER BY seq LIMIT ?",
             (session_id,after,limit))]
 
+    def _wake_delivery(self):
+        # The event is already committed. A missing reader is normal:
+        # service startup/resume reads pending receipts from SQLite.
+        from .service import notify
+        try:
+            notify(self.runtime.root)
+        except (OSError,ValueError):
+            pass
+
     def send_message(self,session_id,key,text,*,sender=None):
         """Send to an existing participant, without creating or replacing its session."""
         _text(text,65536)
@@ -221,7 +230,9 @@ class LocalControl:
                   "participant outside team")
             self._authorize_session(actor)
         with self.runtime.transaction():
-            return self._emit(session_id,"message",key,{"sender":sender,"text":text})
+            event=self._emit(session_id,"message",key,{"sender":sender,"text":text})
+        self._wake_delivery()
+        return event
 
     def pending_messages(self,session_id,*,after=0,limit=100):
         """Unacknowledged inbox. This does not claim, deliver or call a provider."""
@@ -230,7 +241,7 @@ class LocalControl:
         _number(limit,1,1000)
         return [self._event(r) for r in self.db.execute("""
             SELECT e.* FROM lc_events e LEFT JOIN lc_receipts r ON r.event=e.seq
-            WHERE e.session=? AND e.kind='message' AND e.seq>? AND COALESCE(r.acked,0)=0
+            WHERE e.session=? AND e.kind IN ('message','participant_result') AND e.seq>? AND COALESCE(r.acked,0)=0
             ORDER BY e.seq LIMIT ?""",(session_id,after,limit))]
 
     def _owned_event(self,session,seq):
@@ -390,11 +401,16 @@ class LocalControl:
             old=self.db.execute("SELECT * FROM lc_results WHERE task=? AND generation=?",
                                 (work.task,work.generation)).fetchone()
             if old is not None:
-                return self._repeat_association(old["event"],key,data)
-            event=self._emit(session_id,"result_recorded",key,data)
-            self.db.execute("INSERT INTO lc_results VALUES(?,?,?,?,?)",
-                            (work.task,work.generation,terminal["id"],row["result_hash"],event["seq"]))
-            return event
+                event=self._repeat_association(old["event"],key,data)
+            else:
+                event=self._emit(session_id,"result_recorded",key,data)
+                self.db.execute("INSERT INTO lc_results VALUES(?,?,?,?,?)",
+                                (work.task,work.generation,terminal["id"],row["result_hash"],event["seq"]))
+            if session["manager"] is not None:
+                self._emit(session["manager"],"participant_result","result:"+str(event["seq"]),
+                           {"sender":session_id,"source_event":event["seq"],**data})
+        self._wake_delivery()
+        return event
 
     @staticmethod
     def _artifacts(artifacts):

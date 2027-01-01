@@ -76,6 +76,23 @@ class LocalControlTests(unittest.TestCase):
         self.reopen()
         self.assertEqual(self.control.pending_messages(worker["id"]),[sent])
 
+    def test_manager_result_inbox_is_idempotent_and_reopened(self):
+        leader = self.session("lead", role="manager")
+        worker = self.session("worker", manager=leader["id"])
+        work = self.submit("work")
+        self.control.bind_task(worker["id"], "assigned", work)
+        supervise(self.root)
+        recorded = self.control.record_result(worker["id"], "accepted", work)
+        self.assertEqual(self.control.record_result(worker["id"], "accepted", work), recorded)
+        self.reopen()
+        inbox = self.control.pending_messages(leader["id"])
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["kind"], "participant_result")
+        self.assertEqual(inbox[0]["payload"]["source_event"], recorded["seq"])
+        receipt = self.control.consume(leader["id"], inbox[0]["seq"])
+        self.control.ack(leader["id"], inbox[0]["seq"], receipt["receipt"])
+        self.assertEqual(self.control.pending_messages(leader["id"]), [])
+
     def test_receipt_requires_intended_session_and_persists(self):
         leader = self.session("lead", role="manager")
         worker = self.session("worker", manager=leader["id"])

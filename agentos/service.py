@@ -17,23 +17,43 @@ CONSUMER = 'service:leader'
 def schema(rt):
     with rt.transaction():
         rt.db.execute('CREATE TABLE IF NOT EXISTS service_config (id INTEGER PRIMARY KEY CHECK(id=1), uid INTEGER NOT NULL, session TEXT NOT NULL, argv TEXT NOT NULL, enabled INTEGER NOT NULL)')
+        if 'mode' not in {r['name'] for r in rt.db.execute('PRAGMA table_info(service_config)')}:
+            rt.db.execute("ALTER TABLE service_config ADD COLUMN mode TEXT NOT NULL DEFAULT 'runtime'")
         rt.db.execute('CREATE TABLE IF NOT EXISTS service_delivery (event TEXT PRIMARY KEY REFERENCES events(id), state TEXT NOT NULL, detail TEXT NOT NULL)')
         rt.db.execute('CREATE TABLE IF NOT EXISTS service_checkpoint (id INTEGER PRIMARY KEY CHECK(id=1), event_row INTEGER NOT NULL)')
         rt.db.execute('INSERT OR IGNORE INTO service_checkpoint VALUES(1,0)')
 
 
-def configure(root, session, argv, approved):
+def configure(root, session, argv, approved, *, team_inbox=False):
     if not approved or not session or not argv or not Path(argv[0]).is_absolute() or any(not isinstance(x, str) or not x for x in argv):
         raise ValueError('explicit approval, session and absolute adapter argv required')
+    if team_inbox:
+        from .localcontrol import LocalControl
+        if not {'{session}', '{seq}', '{receipt}'}.issubset(argv):
+            raise ValueError('team adapter needs session, sequence and receipt')
+        with LocalControl(root) as control:
+            control._authorize_session(control.session(session))
     with Runtime(root) as rt:
         schema(rt)
-        with rt.transaction():
-            if rt.db.execute("SELECT 1 FROM service_delivery WHERE state IN ('started','unknown')").fetchone():
-                raise ValueError('resolve unknown effects before changing binding')
-            rt.db.execute('INSERT OR REPLACE INTO service_config VALUES(1,?,?,?,1)', (os.getuid(),session,canonical(argv)))
-            rt.db.execute("DELETE FROM service_delivery WHERE state='denied'")
+        fd=None
+        try:
+            with rt.transaction():
+                old=rt.db.execute('SELECT mode FROM service_config WHERE id=1').fetchone()
+                if team_inbox or (old and old['mode']=='team'):
+                    fd=private_open(rt.root/'service.lock',os.O_CREAT|os.O_RDWR)
+                    try:
+                        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise ValueError('stop the service before changing a team binding')
+                if rt.db.execute("SELECT 1 FROM service_delivery WHERE state IN ('started','unknown')").fetchone():
+                    raise ValueError('resolve unknown effects before changing binding')
+                rt.db.execute('INSERT OR REPLACE INTO service_config(id,uid,session,argv,enabled,mode) VALUES(1,?,?,?,1,?)', (os.getuid(),session,canonical(argv),'team' if team_inbox else 'runtime'))
+                rt.db.execute("DELETE FROM service_delivery WHERE state='denied'")
+        finally:
+            if fd is not None:
+                os.close(fd)
     notify(root)
-    return {'configured': True, 'uid': os.getuid(), 'session': session}
+    return {'configured': True, 'uid': os.getuid(), 'session': session, 'mode': 'team' if team_inbox else 'runtime'}
 
 
 def fifo(rt):
@@ -65,8 +85,61 @@ def notify(root, value=b'w'):
         return True
 
 
+def process_team(rt, cfg):
+    """Offer existing LocalControl receipts to an explicitly bound receiver.
+
+    The receiver must deduplicate by receipt before any logical effect and
+    explicitly ACK through LocalControl. A failed/missing ACK remains pending;
+    only a FIFO notification, startup or explicit resume causes a replay.
+    """
+    from .localcontrol import LocalControl
+    if not cfg['enabled'] or cfg['uid'] != os.getuid():
+        return
+    with LocalControl(rt.root) as control:
+        session=cfg['session']
+        try:
+            control._authorize_session(control.session(session))
+        except (ValueError,OSError):
+            return
+        high=control.db.execute('SELECT COALESCE(MAX(seq),0) FROM lc_events').fetchone()[0]
+        after=0
+        while after < high:
+            events=control.pending_messages(session,after=after)
+            if not events:
+                break
+            for event in events:
+                after=event['seq']
+                if after > high:
+                    return
+                current=rt.db.execute('SELECT * FROM service_config WHERE id=1').fetchone()
+                if current is None or dict(current)!=dict(cfg):
+                    return
+                try:
+                    receipt=control.consume(session,after)
+                except (ValueError,OSError):
+                    return
+                if receipt['acked']:
+                    continue
+                replacements={'{session}':session,'{seq}':str(after),'{receipt}':receipt['receipt']}
+                argv=[replacements.get(x,x) for x in json.loads(cfg['argv'])]
+                try:
+                    subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL,cwd=directory(rt.root/'service-work'),
+                                   env={'PATH':os.defpath,'LANG':'C.UTF-8'},timeout=30,check=False)
+                except (OSError,subprocess.TimeoutExpired):
+                    pass
+                # ACK is the existing durable LocalControl receipt, not the
+                # executable exit code. Stop on unavailability to preserve order.
+                if not control._receipt(after)['acked']:
+                    return
+
+
 def process(rt):
     schema(rt)
+    cfg=rt.db.execute('SELECT * FROM service_config WHERE id=1').fetchone()
+    if cfg and cfg['mode']=='team':
+        process_team(rt,cfg)
+        return
     # On a restart, a launched adapter without a persisted result has an unknown effect.
     with rt.transaction():
         rt.db.execute("UPDATE service_delivery SET state='unknown', detail='adapter outcome unknown; explicit resolution required' WHERE state='started'")
@@ -86,6 +159,8 @@ def process(rt):
                 with rt.transaction():
                     check_terminal(rt, event)
                     cfg = rt.db.execute('SELECT * FROM service_config WHERE id=1').fetchone()
+                    if cfg and cfg['mode']!='runtime':
+                        return
                     if not cfg or not cfg['enabled'] or cfg['uid'] != os.getuid() or not cfg['session']:
                         raise PermissionError('missing approved local binding')
                     # Persist the invocation intent before releasing approval.
@@ -145,7 +220,7 @@ def status(root):
                 running = True
         finally:
             os.close(fd)
-        cfg = rt.db.execute('SELECT uid,session,enabled FROM service_config WHERE id=1').fetchone()
+        cfg = rt.db.execute('SELECT uid,session,enabled,mode FROM service_config WHERE id=1').fetchone()
         return {'running': running, 'binding': dict(cfg) if cfg else None,
                 'checkpoint': rt.db.execute('SELECT event_row FROM service_checkpoint WHERE id=1').fetchone()[0],
                 'deliveries': [dict(r) for r in rt.db.execute('SELECT * FROM service_delivery ORDER BY rowid')]}

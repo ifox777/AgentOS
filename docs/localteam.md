@@ -14,4 +14,11 @@ Use `prepare --worktree-root ROOT --git ABSOLUTE_GIT SESSION PROJECT/SLOT REPO F
 
 The runtime and local coordination retain independent durable receipts. The example's operator explicitly delivers the message as trusted command input and acknowledges only after the actual result is confirmed. Arbitrary incoming text is not an executable instruction. This is not an automatic model agent, remote execution, a process sandbox, automatic provider wake, or remote provider cancellation. `cancel-pending` stops only work that has not started; `cancel` also requests cancellation of an owned running local task. Check task status and the worker-confirmed result before treating execution as stopped. Do not invoke the supervisor from concurrent operator workflows before the associated submissions are complete. No extra fixed worker count is introduced. Use only a trusted local repository, executables and operator, and dispose of the isolated worktree only after output is retained.
 
+An accepted participant result is also an atomic, idempotent inbox event
+for its existing direct manager, carrying an exact result reference.
+Use the explicit receipt-idempotent `--team-inbox` service binding
+described in [delivery service](service.md) to wake an existing local
+receiver without polling. Unavailable receivers leave events pending
+until explicit ACK; ordinary direct messages use the same path.
+
 See [local runner](localrunner.md), [local coordination](localcontrol.md), [identity](identity.md), and [delivery service](service.md).

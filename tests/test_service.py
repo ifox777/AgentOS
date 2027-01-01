@@ -74,6 +74,75 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 2)
         self.assertGreater(self.cli('service-status')['checkpoint'], 0)
 
+    def test_team_inbox_event_wake_pending_receipt_and_replay(self):
+        from agentos.localcontrol import LocalControl, WorkRef
+        package = str(Path(__file__).resolve().parents[1])
+        ready = self.base / "ready"
+        self.adapter.write_text("""import json, sqlite3, sys
+from pathlib import Path
+package, root, log, ready, session, seq, receipt = sys.argv[1:]
+sys.path.insert(0,package)
+from agentos.localcontrol import LocalControl
+with sqlite3.connect(log) as db:
+    db.execute("CREATE TABLE IF NOT EXISTS received(receipt TEXT PRIMARY KEY, seq INTEGER)")
+    db.execute("INSERT OR IGNORE INTO received VALUES(?,?)",(receipt,int(seq)))
+if not Path(ready).exists():
+    sys.exit(1)
+with LocalControl(root) as c:
+    c.ack(session,int(seq),receipt)
+""")
+        with LocalControl(self.root) as c:
+            leader=c.open_session("p","team","lead","manager","example",trusted=True)
+            worker=c.open_session("p","team","worker","worker","example",manager=leader["id"],trusted=True)
+            lead=leader["id"]
+            msg=c.send_message(lead,"reply","Done",sender=worker["id"])
+        self.cli("service-configure","--session",lead,"--team-inbox","--approve-local-binding","--",
+                 sys.executable,'-B',str(self.adapter),package,str(self.root),str(self.log),str(ready),
+                 "{session}","{seq}","{receipt}")
+        self.cli("service-start")
+        def receipt():
+            with LocalControl(self.root) as c:
+                row=c.db.execute("SELECT * FROM lc_receipts WHERE event=?",(msg["seq"],)).fetchone()
+                return dict(row) if row else None
+        self.wait(lambda: self.log.exists() and receipt() is not None)
+        first=receipt()
+        self.assertEqual(first["acked"],0)
+        with self.assertRaises(ValueError):
+            service.configure(self.root,lead,["/usr/bin/true"],True)
+        self.cli("service-stop")
+        self.wait(lambda: not self.cli("service-status")["running"])
+        ready.touch()
+        self.cli("service-start")
+        self.wait(lambda: receipt()["acked"]==1)
+        self.assertEqual(first["receipt"],receipt()["receipt"])
+        with LocalControl(self.root) as c:
+            self.assertEqual(c.pending_messages(lead),[])
+            second=c.send_message(lead,"next","Next",sender=worker["id"])
+            other=c.send_message(worker["id"],"unaddressed","Keep separate",sender=lead)
+        with Runtime(self.root) as rt:
+            work=WorkRef.from_status(rt.submit("p",self.work,"participant-task",["/usr/bin/true"]))
+        with LocalControl(self.root) as c:
+            c.bind_task(worker["id"],"assigned",work)
+        supervise(self.root)
+        with LocalControl(self.root) as c:
+            result=c.record_result(worker["id"],"accepted",work)
+            c.record_result(worker["id"],"accepted",work)
+            forwarded=next(e for e in c.events(lead) if e["kind"]=="participant_result")
+            self.assertEqual(forwarded["payload"]["source_event"],result["seq"])
+        def delivered():
+            with LocalControl(self.root) as c:
+                return not c.pending_messages(lead)
+        self.wait(delivered)
+        self.cli("service-resume")
+        self.cli("service-stop")
+        self.wait(lambda: not self.cli("service-status")["running"])
+        import sqlite3
+        with sqlite3.connect(self.log) as db:
+            rows=db.execute("SELECT seq FROM received ORDER BY seq").fetchall()
+        self.assertEqual(rows,[(msg["seq"],),(second["seq"],),(forwarded["seq"],)])
+        with LocalControl(self.root) as c:
+            self.assertEqual(c.pending_messages(worker["id"]),[other])
+
     def test_denial_and_unknown(self):
         self.submit('first')
         with Runtime(self.root) as rt:

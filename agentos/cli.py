@@ -59,7 +59,7 @@ def main(argv=None):
     s.add_parser('authority-protect')
     for name in ('authority-grant','authority-revoke'):
         a=s.add_parser(name); a.add_argument('--project',required=True); a.add_argument('--team',required=True); a.add_argument('--role',required=True)
-    a=s.add_parser('service-configure'); a.add_argument('--session', required=True); a.add_argument('--approve-local-binding', action='store_true'); a.add_argument('adapter', nargs=argparse.REMAINDER)
+    a=s.add_parser('service-configure'); a.add_argument('--session', required=True); a.add_argument('--approve-local-binding', action='store_true'); a.add_argument('--team-inbox', action='store_true'); a.add_argument('adapter', nargs=argparse.REMAINDER)
     for name in ('service-start','service-status','service-stop','service-resume','_service-run'):
         s.add_parser(name)
     a=s.add_parser('service-resolve'); a.add_argument('event'); a.add_argument('--outcome', choices=('succeeded','retry'), required=True)
@@ -122,7 +122,7 @@ def main(argv=None):
             from . import service
             if args.command == 'service-configure':
                 adapter = args.adapter[1:] if args.adapter and args.adapter[0] == '--' else args.adapter
-                result = service.configure(args.data_dir, args.session, adapter, args.approve_local_binding)
+                result = service.configure(args.data_dir, args.session, adapter, args.approve_local_binding, team_inbox=args.team_inbox)
             elif args.command == 'service-start': result = service.start(args.data_dir)
             elif args.command == 'service-status': result = service.status(args.data_dir)
             elif args.command == 'service-stop': result = {'signalled': service.notify(args.data_dir, b's')}
