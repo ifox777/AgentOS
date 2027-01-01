@@ -1,0 +1,5 @@
+# Dependency provenance
+
+Runtime and build use the Python standard library. Installation requires a wheel-capable installer. Both CI workflows reference actions/checkout v4.3.1 at commit 34e114876b0b11c390a56381ad16ebd13914f8d5; its bytes and hosted CI compatibility have not been independently verified. No provider dependency is bundled.
+
+Local integration used Python 3.14.5, SQLite 3.55.0, and pip 26.1.1. The repository's custom standard-library build script emits the wheel and source archive; no runtime third-party package or provider is bundled. These are local observations, not claims about hosted runners or other platforms. Checkout is pinned in both workflows; the hosted action, its license, and runner toolchain remain unverified here. Python, SQLite, pip and checkout have separate upstream licensing; exact applicable versions and license texts must be independently verified before distribution. The owner granted MIT distribution rights; see LICENSE. Private data, credentials, runtime state and provider binaries are excluded from the intended distribution.
