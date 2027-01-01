@@ -33,11 +33,13 @@ os.execve(argv[0], argv, os.environ)
 """
 
 
-def run(request: ProcessRequest, on_spawn=None) -> ProcessResult:
+def run(request: ProcessRequest, on_spawn=None, on_grant=None) -> ProcessResult:
     if not request.argv:
         raise ValueError('empty command')
     if not 0 < request.timeout <= 300:
         raise ValueError('timeout outside allowed bounds')
+    if (on_spawn is None) != (on_grant is None):
+        raise ValueError('gated launch requires both durable callbacks')
     buffers = [bytearray(), bytearray()]
     selector = selectors.DefaultSelector()
     p = None
@@ -65,6 +67,12 @@ def run(request: ProcessRequest, on_spawn=None) -> ProcessResult:
             # Callback must return true only after the receipt transaction commits.
             if on_spawn(p.pid) is not True:
                 raise ValueError("launch receipt was not confirmed")
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(request.argv, request.timeout)
+            # Record authorization intent before writing the grant byte. A
+            # committed PID alone is not proof that the wrapper could exec.
+            if on_grant(p.pid) is not True:
+                raise ValueError("launch authorization was not confirmed")
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(request.argv, request.timeout)
             os.write(write_fd, b"G")

@@ -253,7 +253,7 @@ class Runtime:
             ).fetchone()
             if row is None:
                 return None
-            self.db.execute("UPDATE attempts SET state='running', worker_pid=?, launch_gate=? WHERE id=?", (os.getpid(), int(gated), attempt))
+            self.db.execute("UPDATE attempts SET state='running', worker_pid=?, launch_gate=? WHERE id=?", (os.getpid(), 2 if gated else 0, attempt))
             self.db.execute("UPDATE tasks SET state='running' WHERE id=? AND generation=?", (row["id"], row["generation"]))
             self.event(row["id"], row["generation"], "running", {"attempt": attempt, "worker_pid": os.getpid()})
             return dict(row)
@@ -263,14 +263,29 @@ class Runtime:
             raise ValueError("invalid process receipt")
         with self.transaction():
             row = self.db.execute(
-                """UPDATE attempts SET process_pid=? WHERE id=? AND task=? AND generation=? AND state='running' AND launch_gate=1 AND (process_pid IS NULL OR process_pid=?)
+                """UPDATE attempts SET process_pid=? WHERE id=? AND task=? AND generation=? AND state='running' AND launch_gate IN (2,3) AND (process_pid IS NULL OR process_pid=?)
                    AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND generation=? AND state='running')""",
                 (pid, attempt, task, generation, pid, task, generation),
             )
             if row.rowcount != 1:
                 raise ValueError("stale worker")
-            self.event(task, generation, "process_started", {"attempt": attempt, "pid": pid, "launch_gate": 1})
-        # Only a committed receipt allows the waiting wrapper to exec.
+            self.event(task, generation, "process_started", {"attempt": attempt, "pid": pid, "launch_gate": 2})
+        return True
+
+    def authorize_launch(self, task, attempt, generation, pid):
+        # Gate values: 0 legacy; 1 prior receipt-only protocol; 2 grant not
+        # authorized; 3 grant authorization committed (may have executed).
+        with self.transaction():
+            row = self.db.execute(
+                """UPDATE attempts SET launch_gate=3 WHERE id=? AND task=? AND generation=? AND state='running'
+                   AND launch_gate IN (2,3) AND process_pid=?
+                   AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND generation=? AND state='running')""",
+                (attempt, task, generation, pid, task, generation),
+            )
+            if row.rowcount != 1:
+                raise ValueError("stale or unbound launch authorization")
+            self.event(task, generation, "launch_authorized", {"attempt": attempt, "pid": pid})
+        # Adapter writes the pipe grant only after this transaction commits.
         return True
 
     def persist_result(self, attempt, payload):
@@ -382,7 +397,11 @@ class Runtime:
             row = self.status(task)
             if row["state"] not in ("failed", "uncertain"):
                 raise ValueError("not retryable")
-            if row["state"] == "uncertain":
+            if row["state"] == "uncertain" and row["launch_gate"] != 2:
+                # A lost worker with gate=2 never durably authorized its
+                # waiting wrapper. The pipe cannot have granted execution,
+                # regardless of whether an orphan zombie has been reaped.
+                # All other protocols/intents conservatively guard liveness.
                 if row["process_pid"] is None:
                     # Only the new pipe protocol proves that a missing committed
                     # PID cannot have authorized execution. Legacy unknown-PID
@@ -446,6 +465,7 @@ def worker(data_dir, attempt):
             result = run(
                 ProcessRequest(tuple(json.loads(row["argv"])), str(workspace), env, row["timeout"]),
                 on_spawn=lambda pid: runtime.process_started(task, attempt, generation, pid),
+                on_grant=lambda pid: runtime.authorize_launch(task, attempt, generation, pid),
             )
             payload.update(state="completed" if result.returncode == 0 else "failed",
                            returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)

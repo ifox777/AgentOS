@@ -267,13 +267,24 @@ worker(sys.argv[1],sys.argv[2])
             proc.communicate(timeout=10)
             self.call("runtime-reconcile")
             self.assertEqual(self.status(job["id"])["state"], "uncertain")
-            def dead():
+            def terminated():
                 try:
                     os.killpg(child, 0)
                 except ProcessLookupError:
                     return True
+                if sys.platform.startswith("linux"):
+                    # Container PID 1 may never reap an orphan. A zombie has
+                    # exited; killpg(0) reports its group, not runnable work.
+                    try:
+                        tail = (pathlib.Path("/proc")/str(child)/"stat").read_text().rsplit(")", 1)[1]
+                    except FileNotFoundError:
+                        return True
+                    return tail.split()[0] == "Z"
                 return False
-            self.wait_for(dead, "closed grant pipe did not terminate wrapper")
+            self.wait_for(terminated, "closed grant pipe did not terminate wrapper")
+            self.assertFalse((self.workspace/"effects").exists())
+            events = self.call("runtime-events", "--consumer", "test")
+            self.assertFalse(any(e["kind"] == "launch_authorized" for e in events))
             self.call("runtime-retry", job["id"], "--accept-possible-duplicate-effects")
             (self.workspace/"go").touch()
             self.call("supervise", "--once")
@@ -339,6 +350,8 @@ worker(sys.argv[1],sys.argv[2])
             supervisor.communicate(timeout=10)
             self.call("runtime-reconcile")
             self.assertEqual(self.status(job["id"])["state"], "uncertain")
+            events = self.call("runtime-events", "--consumer", "test")
+            self.assertEqual(sum(e["kind"] == "launch_authorized" for e in events), 1)
             os.killpg(child, 0)
             p = subprocess.run(self.command("runtime-retry", job["id"], "--accept-possible-duplicate-effects"),
                                cwd=ROOT, env=self.env, capture_output=True, text=True)
@@ -424,3 +437,49 @@ worker(sys.argv[1],sys.argv[2])
                 runtime.process_started(job["id"], job["attempt"], 1, os.getpid()+1)
             self.assertEqual(runtime.status(job["id"])["process_pid"], os.getpid())
             self.assertEqual(sum(e["kind"]=="process_started" for e in runtime.events("test")), 1)
+            with self.assertRaises(ValueError):
+                runtime.authorize_launch(job["id"], job["attempt"], 1, os.getpid()+1)
+            self.assertTrue(runtime.authorize_launch(job["id"], job["attempt"], 1, os.getpid()))
+            self.assertTrue(runtime.authorize_launch(job["id"], job["attempt"], 1, os.getpid()))
+            self.assertEqual(sum(e["kind"]=="launch_authorized" for e in runtime.events("test")), 1)
+
+    def test_worker_crash_after_authorization_before_pipe_byte_does_not_auto_retry(self):
+        job = self.submit(self.run_effect())
+        from agentos.runtime import Runtime
+        with Runtime(self.data) as runtime:
+            runtime.claim()
+        marker = self.workspace/"authorized"
+        wrapper = """import pathlib,sys,time
+from agentos.runtime import Runtime,worker
+original=Runtime.authorize_launch
+def pause(self,task,attempt,generation,pid):
+    result=original(self,task,attempt,generation,pid)
+    pathlib.Path(sys.argv[3]).write_text(str(pid))
+    time.sleep(20)
+    return result
+Runtime.authorize_launch=pause
+worker(sys.argv[1],sys.argv[2])
+"""
+        proc = subprocess.Popen([sys.executable, "-c", wrapper, str(self.data), job["attempt"], str(marker)],
+                                cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child = None
+        try:
+            self.wait_for(marker.exists, "worker did not persist grant authorization")
+            child = int(marker.read_text())
+            self.assertEqual(self.status(job["id"])["launch_gate"], 3)
+            self.assertFalse((self.workspace/"effects").exists())
+            proc.kill()
+            proc.communicate(timeout=10)
+            self.call("runtime-reconcile")
+            self.assertEqual(self.status(job["id"])["state"], "uncertain")
+            self.assertEqual(self.status(job["id"])["generation"], 1)
+            self.call("supervise", "--once")
+            self.assertFalse((self.workspace/"effects").exists())
+            self.assertEqual(self.status(job["id"])["state"], "uncertain")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=10)
+            if child is not None:
+                try: os.killpg(child, signal.SIGKILL)
+                except ProcessLookupError: pass
