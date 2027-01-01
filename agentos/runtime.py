@@ -52,6 +52,25 @@ def check_private(info, is_directory=False, single_link=False):
         raise ValueError("runtime file has unexpected hard links")
 
 
+def check_sqlite_sidecars(db_path):
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db_path) + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        check_private(info)
+        # SQLite's last connection may unlink a sidecar concurrently with
+        # lstat. A zero-link inode is a removed entry, not a hard-linked file.
+        # Revalidate the pathname once; a replacement must pass all checks.
+        if info.st_nlink == 0:
+            try:
+                info = sidecar.lstat()
+            except FileNotFoundError:
+                continue
+        check_private(info, single_link=True)
+
+
 def directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     check_private(path.lstat(), is_directory=True)
@@ -105,12 +124,7 @@ class Runtime:
         db_path = self.root / "runtime.sqlite3"
         fd = private_open(db_path, os.O_CREAT | os.O_RDWR)
         try:
-            for suffix in ("-wal", "-shm", "-journal"):
-                sidecar = Path(str(db_path) + suffix)
-                try:
-                    check_private(sidecar.lstat(), single_link=True)
-                except FileNotFoundError:
-                    pass
+            check_sqlite_sidecars(db_path)
             self.db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
             try:
                 current, actual = db_path.lstat(), os.fstat(fd)

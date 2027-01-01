@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 from .routing import Catalog, Request, plan, next_route, _read_json
-from .runtime import Runtime, private_open, check_private
+from .runtime import Runtime, private_open, check_sqlite_sidecars
 from .authority import authorize, bind_work
 
 
@@ -21,11 +21,7 @@ class Coordinator:
         try:
             fd = private_open(path, os.O_CREAT | os.O_RDWR)
             try:
-                for suffix in ('-wal','-shm','-journal'):
-                    try:
-                        check_private(Path(str(path)+suffix).lstat(), single_link=True)
-                    except FileNotFoundError:
-                        pass
+                check_sqlite_sidecars(path)
                 self.db = sqlite3.connect(str(path))
             finally:
                 os.close(fd)

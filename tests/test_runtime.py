@@ -483,3 +483,66 @@ worker(sys.argv[1],sys.argv[2])
             if child is not None:
                 try: os.killpg(child, signal.SIGKILL)
                 except ProcessLookupError: pass
+
+    def test_sqlite_sidecar_unlinked_stat_snapshot_is_not_hardlink(self):
+        from unittest.mock import patch
+        from agentos.runtime import Runtime
+        with Runtime(self.data):
+            pass
+        sidecar = self.data/"runtime.sqlite3-wal"
+        sidecar.touch(mode=0o600)
+        fd = os.open(sidecar, os.O_RDONLY)
+        try:
+            sidecar.unlink()
+            stale = os.fstat(fd)
+            self.assertEqual(stale.st_nlink, 0)
+            original = pathlib.Path.lstat
+            observed = []
+            def raced(path, *args, **kwargs):
+                if path == sidecar and not observed:
+                    observed.append(True)
+                    return stale
+                return original(path, *args, **kwargs)
+            with patch.object(pathlib.Path, "lstat", new=raced):
+                with Runtime(self.data) as runtime:
+                    self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(len(observed), 1)
+        finally:
+            os.close(fd)
+
+    def test_sqlite_sidecar_replacement_after_unlinked_snapshot_is_validated(self):
+        from unittest.mock import patch
+        from agentos.runtime import Runtime
+        with Runtime(self.data):
+            pass
+        sidecar = self.data/"runtime.sqlite3-wal"
+        outside = self.base/"outside.sqlite"
+        outside.write_bytes(b"untouched")
+        outside.chmod(0o600)
+        for link in ("symlink","hardlink"):
+            with self.subTest(link=link):
+                sidecar.touch(mode=0o600)
+                fd = os.open(sidecar, os.O_RDONLY)
+                try:
+                    sidecar.unlink()
+                    stale = os.fstat(fd)
+                    self.assertEqual(stale.st_nlink, 0)
+                    if link == "symlink":
+                        sidecar.symlink_to(outside)
+                    else:
+                        sidecar.hardlink_to(outside)
+                    original = pathlib.Path.lstat
+                    observed = []
+                    def raced(path, *args, **kwargs):
+                        if path == sidecar and not observed:
+                            observed.append(True)
+                            return stale
+                        return original(path, *args, **kwargs)
+                    with patch.object(pathlib.Path, "lstat", new=raced):
+                        with self.assertRaises((ValueError, OSError)):
+                            with Runtime(self.data):
+                                pass
+                    self.assertEqual(outside.read_bytes(), b"untouched")
+                finally:
+                    sidecar.unlink()
+                    os.close(fd)
