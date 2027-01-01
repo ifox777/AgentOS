@@ -7,3 +7,8 @@ Consolidate GitHub and GitVerse CI into one workflow, select an explicit Python 
 ## v0.1.0-preview.1 (0.1.0rc1)
 
 Initial local ledger and CLI preview, offline packaging, privacy checks and explicit SQLite connection ownership. Provider, hooks and hosted CI remain unverified.
+
+## Unreleased
+
+- Added a POSIX local supervisor and worker runtime with persisted launch receipts, result recovery, generation fencing and per-consumer ACK reconciliation; preview ledger commands remain unchanged.
+- Gate execution on a committed process receipt; close the launch gap on parent death and reject linked or insecure runtime files.
